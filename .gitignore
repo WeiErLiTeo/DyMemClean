@@ -1,0 +1,24 @@
+# Gradle & Kotlin
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+
+# Local & signing configs
+local.properties
+debug.keystore
+*.keystore
+*.jks
+
+# Build outputs & diagnostics
+*.apk
+*.aab
+*.hprof
+*.log
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
