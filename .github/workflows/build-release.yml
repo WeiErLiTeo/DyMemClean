@@ -27,24 +27,22 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Cache Android SDK & Gradle build caches
+      - name: Cache Android build & Kotlin caches
         uses: actions/cache@v4
         with:
           path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
             ~/.android/build-cache
             .gradle
             app/build/kotlin
-          key: ${{ runner.os }}-gradle-r8-${{ hashFiles('**/*.gradle*', '**/gradle/libs.versions.toml', 'gradle.properties') }}
+          key: ${{ runner.os }}-android-build-${{ hashFiles('**/*.gradle*', '**/gradle/libs.versions.toml', 'gradle.properties') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-r8-
+            ${{ runner.os }}-android-build-
 
       - name: Cache compiled ARM64 libdymemtrim.so
         id: cache-native
@@ -96,7 +94,7 @@ jobs:
       - name: Set up Gradle (with built-in cache)
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.4.0'
+          gradle-version: '9.9.3'
           cache-read-only: false
 
       - name: Build R8 minified Release APK
