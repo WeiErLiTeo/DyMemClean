@@ -8,6 +8,10 @@
 -keep class org.luckypray.dexkit.** { *; }
 
 # Preserve host runtime, memory guard & comment live-photo merger entry points
+-keep class com.dyclean.searchmid.hook.** { *; }
+-keepclassmembers class * {
+    native <methods>;
+}
 -keep class com.dyclean.searchmid.hook.HostRuntime { *; }
 -keep class com.dyclean.searchmid.hook.MemoryGuardEngine { *; }
 -keep class com.dyclean.searchmid.hook.MemoryGuardEngine$* { *; }

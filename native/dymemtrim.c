@@ -1,8 +1,11 @@
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <link.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,21 +18,130 @@
 #define PM_BUF_COUNT     1024
 #define FILE_CMP_BUF_SZ   65536ULL
 #define FILE_CMP_DYN_SZ   (512ULL * 1024ULL)
+#define FADV_WILLNEED_VAL 3
 #define FADV_DONTNEED_VAL 4
+#define MADV_WILLNEED_VAL 3
+#define SCUDO_M_DECAY_TIME (-100)
+#define SCUDO_M_CACHE_COUNT_MAX (-200)
+#define SCUDO_M_CACHE_SIZE_MAX (-201)
+#define SCUDO_SEC_COUNT_LIMIT 4
+#define SCUDO_SEC_SIZE_LIMIT (512 * 1024)
+#define JNI_EXPORT __attribute__((visibility("default")))
 
 typedef const struct JNINativeInterface_* JNIEnv;
 typedef void* jclass;
 typedef uint8_t jboolean;
+typedef int32_t jint;
 typedef int64_t jlong;
 
 typedef int (*mallopt_fn)(int, int);
 typedef int (*malloc_trim_fn)(size_t);
 typedef int (*posix_fadvise_fn)(int, off_t, off_t, int);
+typedef int (*madvise_fn)(void*, size_t, int);
+typedef int (*mlock_fn)(const void*, size_t);
+typedef int (*mlock2_fn)(const void*, size_t, int);
+typedef void* (*dlopen_fn)(const char* filename, int flags);
+typedef void* (*android_dlopen_ext_fn)(const char* filename, int flags, const void* extinfo);
+
+typedef void* bytehook_stub_t;
+typedef bool (*bytehook_caller_allow_filter_t)(const char* caller_path_name, void* arg);
+typedef void (*bytehook_hooked_t)(
+    bytehook_stub_t task_stub,
+    int status_code,
+    const char* caller_path_name,
+    const char* sym_name,
+    void* new_func,
+    void* prev_func,
+    void* arg
+);
+typedef bytehook_stub_t (*bytehook_hook_partial_fn)(
+    bytehook_caller_allow_filter_t caller_allow_filter,
+    void* caller_allow_filter_arg,
+    const char* callee_path_name,
+    const char* sym_name,
+    void* new_func,
+    bytehook_hooked_t hooked,
+    void* hooked_arg
+);
+typedef void* (*bytehook_get_prev_func_fn)(void* func);
+typedef void (*bytehook_pop_stack_fn)(void* return_address);
+typedef int (*bytehook_get_mode_fn)(void);
 
 static pthread_once_t g_alloc_once = PTHREAD_ONCE_INIT;
 static mallopt_fn g_mallopt = NULL;
 static malloc_trim_fn g_malloc_trim = NULL;
 static posix_fadvise_fn g_fadvise = NULL;
+
+static pthread_mutex_t g_bh_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_bh_syms_loaded = 0;
+static int g_bh_guard_installed = 0;
+static int g_bh_dlopen_installed = 0;
+static int g_bh_mode_manual = 0;
+static bytehook_hook_partial_fn g_bh_hook_partial = NULL;
+static bytehook_get_prev_func_fn g_bh_get_prev = NULL;
+static bytehook_pop_stack_fn g_bh_pop_stack = NULL;
+static bytehook_stub_t g_bh_mallopt_stub = NULL;
+static bytehook_stub_t g_bh_madvise_stub = NULL;
+static bytehook_stub_t g_bh_mlock_stub = NULL;
+static bytehook_stub_t g_bh_mlock2_stub = NULL;
+static bytehook_stub_t g_bh_fadvise_stub = NULL;
+static bytehook_stub_t g_bh_dlopen_stub = NULL;
+static bytehook_stub_t g_bh_dlopen_ext_stub = NULL;
+
+struct find_lib_ctx {
+    const char* needle;
+    char* out;
+    size_t out_sz;
+    int found;
+};
+
+static int dl_find_cb(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    struct find_lib_ctx* ctx = (struct find_lib_ctx*)data;
+    if (!info || !info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
+    if (strstr(info->dlpi_name, ctx->needle) != NULL) {
+        strncpy(ctx->out, info->dlpi_name, ctx->out_sz - 1);
+        ctx->out[ctx->out_sz - 1] = '\0';
+        ctx->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int find_loaded_lib_path(const char* needle, char* out, size_t out_sz) {
+    if (!needle || !out || out_sz == 0) return 0;
+    out[0] = '\0';
+    struct find_lib_ctx ctx = { needle, out, out_sz, 0 };
+    dl_iterate_phdr(dl_find_cb, &ctx);
+    return ctx.found;
+}
+
+static int ensure_bytehook_syms_locked(void) {
+    if (g_bh_syms_loaded) return 1;
+    char bh_path[512];
+    void* handle = NULL;
+    if (find_loaded_lib_path("libbytehook.so", bh_path, sizeof(bh_path))) {
+        handle = dlopen(bh_path, RTLD_NOLOAD);
+    }
+    if (!handle) {
+        handle = dlopen("libbytehook.so", RTLD_NOLOAD);
+    }
+    if (!handle) return 0;
+
+    bytehook_hook_partial_fn hook_partial = (bytehook_hook_partial_fn)dlsym(handle, "bytehook_hook_partial");
+    bytehook_get_prev_func_fn get_prev = (bytehook_get_prev_func_fn)dlsym(handle, "bytehook_get_prev_func");
+    bytehook_pop_stack_fn pop_stack = (bytehook_pop_stack_fn)dlsym(handle, "bytehook_pop_stack");
+    bytehook_get_mode_fn get_mode = (bytehook_get_mode_fn)dlsym(handle, "bytehook_get_mode");
+    if (!hook_partial || !get_prev || !pop_stack) {
+        return 0;
+    }
+    g_bh_hook_partial = hook_partial;
+    g_bh_get_prev = get_prev;
+    g_bh_pop_stack = pop_stack;
+    g_bh_mode_manual = (get_mode && get_mode() == 1) ? 1 : 0;
+    g_bh_syms_loaded = 1;
+    return 1;
+}
 
 static void init_alloc_symbols(void) {
     g_mallopt = (mallopt_fn)dlsym(RTLD_DEFAULT, "mallopt");
@@ -37,8 +149,132 @@ static void init_alloc_symbols(void) {
     g_fadvise = (posix_fadvise_fn)dlsym(RTLD_DEFAULT, "posix_fadvise");
 }
 
+static bool host_caller_filter_cb(const char* caller_path_name, void* arg) {
+    (void)arg;
+    if (!caller_path_name || caller_path_name[0] == '\0') return false;
+    if (strstr(caller_path_name, "libdymemtrim") != NULL ||
+        strstr(caller_path_name, "dyclean_libdymemtrim") != NULL ||
+        strstr(caller_path_name, "com.dyclean.searchmid") != NULL ||
+        strstr(caller_path_name, "libc.so") != NULL ||
+        strstr(caller_path_name, "libdl.so") != NULL ||
+        strstr(caller_path_name, "libart") != NULL ||
+        strstr(caller_path_name, "libmetasec_ml") != NULL ||
+        strstr(caller_path_name, "libbdbadger") != NULL ||
+        strstr(caller_path_name, "shadowhook") != NULL ||
+        strstr(caller_path_name, "bytehook") != NULL ||
+        strstr(caller_path_name, "lspd") != NULL ||
+        strstr(caller_path_name, "zygisk") != NULL ||
+        strstr(caller_path_name, "libdexkit") != NULL ||
+        strstr(caller_path_name, "libmiao") != NULL) {
+        return false;
+    }
+    return strstr(caller_path_name, "com.ss.android.ugc.aweme") != NULL;
+}
+
+static int is_blocked_dlopen_target(const char* filename) {
+    if (!filename || filename[0] == '\0') return 0;
+    if (strstr(filename, "dyclean") != NULL) return 0;
+    return strstr(filename, "libbytebench.so") != NULL ||
+           strstr(filename, "libbytennllm.so") != NULL ||
+           strstr(filename, "libbytennllm_jni.so") != NULL ||
+           strstr(filename, "libbmf_hydra.so") != NULL ||
+           strstr(filename, "libbmf_hydra_lite.so") != NULL;
+}
+
+static int dyclean_mallopt_proxy(int param, int value) {
+    void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_mallopt_proxy) : NULL;
+    mallopt_fn orig = prev_ptr ? (mallopt_fn)prev_ptr : g_mallopt;
+    int eff_value = (param == SCUDO_M_DECAY_TIME && value > 0) ? 0 : value;
+    int ret = orig ? orig(param, eff_value) : 0;
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return ret;
+}
+
 /*
- * 调用分配器空页回收：
+ * 底层地基断根 1：拦截宿主 .so（libjato / libsysoptimizer / libkeva 等）对 madvise(..., MADV_WILLNEED) 的预读拉页。
+ * MADV_DONTNEED / MADV_FREE 等回收调用 100% 透传。
+ */
+static int dyclean_madvise_proxy(void* addr, size_t length, int advice) {
+    void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_madvise_proxy) : NULL;
+    int ret = 0;
+    if (advice != MADV_WILLNEED_VAL) {
+        madvise_fn orig = prev_ptr ? (madvise_fn)prev_ptr : madvise;
+        ret = orig(addr, length, advice);
+    }
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return ret;
+}
+
+/*
+ * 底层地基断根 2：拦截宿主 libjato.so 的 mlock / mlock2 锁页，避免 vdex/odex 物理页被锁死无法回收。
+ */
+static int dyclean_mlock_proxy(const void* addr, size_t len) {
+    (void)addr;
+    (void)len;
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return 0;
+}
+
+static int dyclean_mlock2_proxy(const void* addr, size_t len, int flags) {
+    (void)addr;
+    (void)len;
+    (void)flags;
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return 0;
+}
+
+/*
+ * 底层地基断根 3：拦截宿主 libjato.so / libeffect.so 的 posix_fadvise(..., POSIX_FADV_WILLNEED) 文件页预读。
+ */
+static int dyclean_fadvise_proxy(int fd, off_t offset, off_t len, int advice) {
+    void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_fadvise_proxy) : NULL;
+    int ret = 0;
+    if (advice != FADV_WILLNEED_VAL) {
+        posix_fadvise_fn orig = prev_ptr ? (posix_fadvise_fn)prev_ptr : g_fadvise;
+        ret = orig ? orig(fd, offset, len, advice) : 0;
+    }
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return ret;
+}
+
+static void* dyclean_dlopen_proxy(const char* filename, int flags) {
+    void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_dlopen_proxy) : NULL;
+    void* ret = NULL;
+    if (!is_blocked_dlopen_target(filename)) {
+        dlopen_fn orig = prev_ptr ? (dlopen_fn)prev_ptr : dlopen;
+        ret = orig(filename, flags);
+    }
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return ret;
+}
+
+static void* dyclean_dlopen_ext_proxy(const char* filename, int flags, const void* extinfo) {
+    void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_dlopen_ext_proxy) : NULL;
+    void* ret = NULL;
+    if (!is_blocked_dlopen_target(filename)) {
+        android_dlopen_ext_fn orig = (android_dlopen_ext_fn)prev_ptr;
+        ret = orig ? orig(filename, flags, extinfo) : NULL;
+    }
+    if (!g_bh_mode_manual && g_bh_pop_stack) {
+        g_bh_pop_stack(__builtin_return_address(0));
+    }
+    return ret;
+}
+
+/*
+ * 调用分配器空页回收（每次先重申 M_DECAY_TIME=0）：
  * 1 = Scudo M_PURGE_ALL (-104)
  * 2 = Scudo M_PURGE (-101)
  * 3 = malloc_trim(0) 兜底
@@ -47,6 +283,7 @@ static void init_alloc_symbols(void) {
 static jlong purge_allocator_internal(void) {
     pthread_once(&g_alloc_once, init_alloc_symbols);
     if (g_mallopt) {
+        g_mallopt(SCUDO_M_DECAY_TIME, 0);
         if (g_mallopt(-104, 0) != 0) {
             return 1;
         }
@@ -88,8 +325,9 @@ static int is_excluded_path(const char* path) {
         strstr(path, "libkeva") != NULL) {
         return 1;
     }
-    /* 保护模块自身、运行时与 hook 框架段 */
-    if (strstr(path, "dyclean") != NULL ||
+    /* 保护模块自身、运行时与 hook 框架段（注意绝不能误排除 dyclean_dexback 磁盘替身！） */
+    if (strstr(path, "dyclean_libdymemtrim") != NULL ||
+        strstr(path, "com.dyclean.searchmid") != NULL ||
         strstr(path, "dymemtrim") != NULL ||
         strstr(path, "lspd") != NULL ||
         strstr(path, "lsposed") != NULL ||
@@ -98,34 +336,87 @@ static int is_excluded_path(const char* path) {
         strstr(path, "libart") != NULL ||
         strstr(path, "shadowhook") != NULL ||
         strstr(path, "bytehook") != NULL ||
-        strstr(path, "libbinder") != NULL) {
+        strstr(path, "libbinder") != NULL ||
+        strstr(path, "libmetasec_ml") != NULL ||
+        strstr(path, "libbdbadger") != NULL ||
+        has_suffix(path, "/libc.so") ||
+        has_suffix(path, "/libm.so") ||
+        has_suffix(path, "/libdl.so")) {
         return 1;
     }
     return 0;
 }
 
+static int is_hot_foreground_rxp(const char* path) {
+    return strstr(path, "libttmplayer.so") != NULL ||
+           strstr(path, "libttffmpeg.so") != NULL ||
+           strstr(path, "libavmdlv2.so") != NULL ||
+           strstr(path, "libsscronet.so") != NULL ||
+           strstr(path, "libbyteVC2dec.so") != NULL ||
+           strstr(path, "libByteVC1_dec.so") != NULL ||
+           strstr(path, "libpreload.so") != NULL;
+}
+
 /*
- * 命中目标规则：
- * - 严禁触碰任何可执行段（perms[2] == 'x'）与匿名段（非 '/' 开头）
+ * 命中目标规则（mode: 0=仅Purge, 1=前台冷页+非热r-xp, 2=真退后台全包零脏页r-xp）：
+ * - 严禁触碰匿名段（非 '/' 开头）与受保护系统/风控/hook 库
  * - 主包与插件的 .vdex（含 rw-p 与 r--p）
- * - base.apk、base.odex、plugins 下 .apk / .dex / .odex 及包内 .so 的只读段（perms[1] == '-'）
+ * - base.apk、base.odex、plugins 下 .apk / .dex / .odex 及包内 .so 的只读段（r--p）
+ * - 仅当 Private_Dirty == 0 时允许对 r-xp 可执行冷代码段做 MADV_DONTNEED（保护 inline hook）
  */
-static int is_target_vma(const char* path, const char* perms, int* out_is_vdex) {
+static int is_target_vma(const char* path, const char* perms, int mode, int* out_is_vdex, int* out_is_rxp) {
     if (out_is_vdex) *out_is_vdex = 0;
+    if (out_is_rxp) *out_is_rxp = 0;
+    if (mode <= 0) return 0;
     if (!path || path[0] != '/') return 0;
-    if (perms[0] != 'r' || perms[2] == 'x') return 0;
+    if (perms[0] != 'r') return 0;
     if (perms[3] != 'p' && perms[3] != 's') return 0;
     if (is_excluded_path(path)) return 0;
-    if (strstr(path, "com.ss.android.ugc.aweme") == NULL) return 0;
 
     int is_readonly = (perms[1] == '-');
+    int is_exec = (perms[2] == 'x');
     int is_rw_private = (perms[1] == 'w' && perms[3] == 'p');
+
+    /* 跨包纯净零脏页段（r--p 与零脏页 r-xp，process_vma 严格校验 Private_Dirty == 0 保护 inline hook） */
+    if (strstr(path, "com.ss.android.ugc.aweme") == NULL) {
+        if (is_readonly && perms[3] == 'p') {
+            int cross_match = (strstr(path, "com.google.android.webview") != NULL && has_suffix(path, ".apk")) ||
+                              ((strstr(path, "com.example.dyhelper") != NULL || strstr(path, "com.yuexin.panel") != NULL) &&
+                               (has_suffix(path, ".apk") || has_suffix(path, ".vdex") || has_suffix(path, ".odex"))) ||
+                              (!is_exec && strstr(path, "/system/fonts/") != NULL &&
+                               (has_suffix(path, ".ttf") || has_suffix(path, ".ttc") || has_suffix(path, ".otf")));
+            if (cross_match) {
+                if (is_exec && out_is_rxp) *out_is_rxp = 1;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     int is_plugin_dir = (strstr(path, "/plugins/") != NULL);
     int is_vdex = (strstr(path, "/oat/arm64/base.vdex") != NULL) ||
                   (is_plugin_dir && has_suffix(path, ".vdex"));
 
+    if (is_exec) {
+        if (!is_readonly || perms[3] != 'p') return 0;
+        if ((mode == 1 || mode == 3) && is_hot_foreground_rxp(path)) return 0;
+        int rxp_match = (strstr(path, "/oat/arm64/base.odex") != NULL) ||
+                        (strstr(path, "/base.apk") != NULL) ||
+                        has_suffix(path, ".so") ||
+                        (is_plugin_dir && (has_suffix(path, ".odex") || has_suffix(path, ".apk")));
+        if (rxp_match) {
+            if (out_is_rxp) *out_is_rxp = 1;
+            return 1;
+        }
+        return 0;
+    }
+
     if (is_vdex && (is_readonly || is_rw_private)) {
         if (out_is_vdex) *out_is_vdex = 1;
+        return 1;
+    }
+
+    if (is_readonly && !is_exec && perms[3] == 'p' && strstr(path, "/dyclean_dexback/") != NULL) {
         return 1;
     }
 
@@ -306,6 +597,7 @@ static void process_vma(
     uint64_t vma_offset,
     const char* perms,
     const char* path,
+    int mode,
     int has_dirty_field,
     uint64_t private_dirty_kb,
     uint64_t page_size,
@@ -314,11 +606,22 @@ static void process_vma(
     uint64_t* skipped_dirty_pages
 ) {
     int is_vdex = 0;
+    int is_rxp = 0;
     if (end <= start) return;
     if ((start % page_size) != 0) return;
     uint64_t len = end - start;
     if (len < MIN_ADVISE_LEN) return;
-    if (!is_target_vma(path, perms, &is_vdex)) return;
+    if (!is_target_vma(path, perms, mode, &is_vdex, &is_rxp)) return;
+
+    /* 安全铁律：可执行段 r-xp 仅在确认为零脏页时允许整段回收，否则跳过保护 inline hook */
+    if (is_rxp) {
+        if (has_dirty_field && private_dirty_kb == 0) {
+            *total_dn_bytes += flush_clean_run(start, len);
+        } else {
+            (*skipped_dirty_pages) += (private_dirty_kb > 0) ? (private_dirty_kb / (page_size / 1024ULL)) : 1ULL;
+        }
+        return;
+    }
 
     /* 级 1：无脏页的只读段或无脏页 vdex：直接整段 MADV_DONTNEED */
     if (has_dirty_field && private_dirty_kb == 0 && (perms[1] == '-' || is_vdex)) {
@@ -326,7 +629,15 @@ static void process_vma(
         return;
     }
 
-    /* 级 2：pagemap 可读时走零 IO 精确位扫描 */
+    /* mode == 3（前台极速零 IO 微收割）：只收零脏页整段，跳过任何 pagemap / mincore / pread IO，确保耗时 < 2ms */
+    if (mode == 3) {
+        return;
+    }
+
+    /* 级 2：pagemap 可读时走零 IO 精确位扫描（跨包非宿主路径仅允许零脏页整段回收，避免跨包 IO 比对） */
+    if (strstr(path, "com.ss.android.ugc.aweme") == NULL) {
+        return;
+    }
     if (pm_fd < 0) {
         /* 级 3：untrusted_app 下 pagemap 被拒时，走 mincore + open/pread/memcmp 零丢数据比对 */
         scan_clean_via_mincore_cmp(start, len, vma_offset, path, page_size, total_dn_bytes, skipped_dirty_pages);
@@ -405,21 +716,342 @@ static jlong pack_result(uint64_t dontneed_bytes, uint64_t skipped_dirty_pages) 
     return (jlong)(dn_kb | (skipped << 24));
 }
 
-jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativePurgeAllocator(JNIEnv* env, jclass cls) {
+static uint64_t sat_u16_mb(uint64_t kb) {
+    uint64_t mb = kb / 1024ULL;
+    return (mb > 0xFFFFULL) ? 0xFFFFULL : mb;
+}
+
+/*
+ * 复用抖音内置 libbytehook.so（dl_iterate_phdr 突破 Namespace）安装 C 层四大内存系统调用守卫：
+ * 1) mallopt(M_DECAY_TIME, >0) -> 0 防回改
+ * 2) madvise(..., MADV_WILLNEED) -> 0 阻断 libjato/libsysoptimizer/libkeva 预读拉页
+ * 3) mlock / mlock2 -> 0 阻断 libjato 物理锁页
+ * 4) posix_fadvise(..., POSIX_FADV_WILLNEED) -> 0 阻断 libjato/libeffect 文件预读
+ */
+JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallMalloptGuard(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    pthread_once(&g_alloc_once, init_alloc_symbols);
+    pthread_mutex_lock(&g_bh_mutex);
+    if (g_bh_guard_installed) {
+        pthread_mutex_unlock(&g_bh_mutex);
+        return 1;
+    }
+    if (!ensure_bytehook_syms_locked()) {
+        pthread_mutex_unlock(&g_bh_mutex);
+        return 0;
+    }
+    g_bh_mallopt_stub = g_bh_hook_partial(
+        host_caller_filter_cb, NULL, NULL, "mallopt", (void*)dyclean_mallopt_proxy, NULL, NULL
+    );
+    g_bh_madvise_stub = g_bh_hook_partial(
+        host_caller_filter_cb, NULL, NULL, "madvise", (void*)dyclean_madvise_proxy, NULL, NULL
+    );
+    g_bh_mlock_stub = g_bh_hook_partial(
+        host_caller_filter_cb, NULL, NULL, "mlock", (void*)dyclean_mlock_proxy, NULL, NULL
+    );
+    g_bh_mlock2_stub = g_bh_hook_partial(
+        host_caller_filter_cb, NULL, NULL, "mlock2", (void*)dyclean_mlock2_proxy, NULL, NULL
+    );
+    g_bh_fadvise_stub = g_bh_hook_partial(
+        host_caller_filter_cb, NULL, NULL, "posix_fadvise", (void*)dyclean_fadvise_proxy, NULL, NULL
+    );
+    int ok = (g_bh_mallopt_stub != NULL || g_bh_madvise_stub != NULL || g_bh_mlock_stub != NULL) ? 1 : 0;
+    g_bh_guard_installed = ok;
+    pthread_mutex_unlock(&g_bh_mutex);
+    return ok;
+}
+
+/*
+ * C 层 ByteHook 拦截非核心重库 dlopen / android_dlopen_ext（libbytebench / libbytennllm / libbmf_hydra*）。
+ */
+JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallDlopenGuard(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_bh_mutex);
+    if (g_bh_dlopen_installed) {
+        pthread_mutex_unlock(&g_bh_mutex);
+        return 1;
+    }
+    if (!ensure_bytehook_syms_locked()) {
+        pthread_mutex_unlock(&g_bh_mutex);
+        return 0;
+    }
+    g_bh_dlopen_stub = g_bh_hook_partial(
+        host_caller_filter_cb,
+        NULL,
+        NULL,
+        "dlopen",
+        (void*)dyclean_dlopen_proxy,
+        NULL,
+        NULL
+    );
+    g_bh_dlopen_ext_stub = g_bh_hook_partial(
+        host_caller_filter_cb,
+        NULL,
+        NULL,
+        "android_dlopen_ext",
+        (void*)dyclean_dlopen_ext_proxy,
+        NULL,
+        NULL
+    );
+    int ok = (g_bh_dlopen_stub != NULL || g_bh_dlopen_ext_stub != NULL) ? 1 : 0;
+    g_bh_dlopen_installed = ok;
+    pthread_mutex_unlock(&g_bh_mutex);
+    return ok;
+}
+
+static uint32_t read_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t* p) {
+    return (uint64_t)read_u32_le(p)
+         | ((uint64_t)read_u32_le(p + 4) << 32);
+}
+
+/*
+ * 核武器：将进程内只读 (r--p) 匿名 DEX 脏页（含压缩解压的插件与模块 DEX）
+ * 经 5 重安全校验 + Adler32/SHA1 内容寻址物理去重原子落盘到抖音 code_cache/dyclean_dexback/，
+ * 再以 mmap(PROT_READ, MAP_PRIVATE | MAP_FIXED) 原子替换为可随时 MADV_DONTNEED 的磁盘文件映射。
+ * 返回低 24 位 remapped_kb，bit[24..47] remapped_count。
+ */
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAnonDexToFile(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    pthread_once(&g_alloc_once, init_alloc_symbols);
+
+    const char* base_dir = NULL;
+    if (access("/data/user/0/com.ss.android.ugc.aweme/code_cache", W_OK) == 0) {
+        base_dir = "/data/user/0/com.ss.android.ugc.aweme/code_cache/dyclean_dexback";
+    } else if (access("/data/data/com.ss.android.ugc.aweme/code_cache", W_OK) == 0) {
+        base_dir = "/data/data/com.ss.android.ugc.aweme/code_cache/dyclean_dexback";
+    } else {
+        return 0;
+    }
+    if (mkdir(base_dir, 0700) != 0 && errno != EEXIST) {
+        return 0;
+    }
+
+    FILE* fp = fopen("/proc/self/smaps", "r");
+    if (!fp) return 0;
+
+    long ps = sysconf(_SC_PAGESIZE);
+    uint64_t page_size = (ps > 0) ? (uint64_t)ps : 4096ULL;
+    uint64_t remapped_bytes = 0;
+    uint64_t remapped_count = 0;
+
+    /* 先收集候选段，避免一边扫 smaps 一边 MAP_FIXED 改变 VMA 表 */
+    struct dex_vma {
+        uint64_t start;
+        uint64_t len;
+    };
+    struct dex_vma candidates[64];
+    int cand_cnt = 0;
+
+    char line[1024];
+    while (fgets(line, sizeof(line), fp) && cand_cnt < 64) {
+        unsigned long long start = 0, end = 0, offset = 0;
+        unsigned int dev_maj = 0, dev_min = 0;
+        unsigned long long inode = 0;
+        char perms[8] = {0};
+        char path[512] = {0};
+        int matched = sscanf(
+            line,
+            "%llx-%llx %7s %llx %x:%x %llu %511[^\n]",
+            &start, &end, perms, &offset, &dev_maj, &dev_min, &inode, path
+        );
+        if (matched < 7) continue;
+        if (perms[0] != 'r' || perms[1] != '-' || perms[2] != '-' || perms[3] != 'p') continue;
+        if (end <= start) continue;
+        uint64_t len = (uint64_t)(end - start);
+        if (len < 1048576ULL || len > 67108864ULL) continue;
+        if (((uint64_t)start % page_size) != 0 || (len % page_size) != 0) continue;
+
+        const char* p = "";
+        if (matched >= 8) {
+            p = path;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (strstr(p, "dyclean_dexback") != NULL) continue;
+        int path_ok = (p[0] == '\0') ||
+                      (strstr(p, "dalvik-DEX data") != NULL) ||
+                      (strstr(p, "extracted in memory") != NULL);
+        if (!path_ok) continue;
+
+        candidates[cand_cnt].start = (uint64_t)start;
+        candidates[cand_cnt].len = len;
+        cand_cnt++;
+    }
+    fclose(fp);
+
+    pid_t pid = getpid();
+    for (int i = 0; i < cand_cnt; i++) {
+        uint64_t start = candidates[i].start;
+        uint64_t len = candidates[i].len;
+        const uint8_t* hdr = (const uint8_t*)(uintptr_t)start;
+        if (memcmp(hdr, "dex\n0", 5) != 0 || hdr[7] != '\0') continue;
+        uint32_t dex_file_sz = read_u32_le(hdr + 0x20);
+        if (dex_file_sz < 65536U || (uint64_t)dex_file_sz > len) continue;
+
+        uint32_t adler = read_u32_le(hdr + 0x08);
+        uint64_t sha1_lo = read_u64_le(hdr + 0x0C);
+
+        char final_path[768];
+        snprintf(
+            final_path,
+            sizeof(final_path),
+            "%s/dex_%08x_%016llx_%llu.dex",
+            base_dir,
+            adler,
+            (unsigned long long)sha1_lo,
+            (unsigned long long)len
+        );
+
+        struct stat st;
+        int ready = (stat(final_path, &st) == 0 && st.st_size == (off_t)len);
+        if (!ready) {
+            char tmp_path[768];
+            snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_%d_%08x_%d.dex", base_dir, (int)pid, adler, i);
+            int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (tfd < 0) continue;
+
+            uint64_t written = 0;
+            int write_err = 0;
+            while (written < len) {
+                uint64_t chunk = len - written;
+                if (chunk > (512ULL * 1024ULL)) chunk = 512ULL * 1024ULL;
+                ssize_t n = write(tfd, hdr + written, (size_t)chunk);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    write_err = 1;
+                    break;
+                }
+                if (n == 0) {
+                    write_err = 1;
+                    break;
+                }
+                written += (uint64_t)n;
+            }
+            close(tfd);
+            if (write_err || written != len || rename(tmp_path, final_path) != 0) {
+                unlink(tmp_path);
+                continue;
+            }
+        }
+
+        int fd = open(final_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        void* mapped = mmap((void*)(uintptr_t)start, (size_t)len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+        if (mapped == (void*)(uintptr_t)start) {
+            if (g_fadvise) {
+                g_fadvise(fd, 0, (off_t)len, FADV_DONTNEED_VAL);
+            }
+            madvise((void*)(uintptr_t)start, (size_t)len, MADV_DONTNEED);
+            remapped_bytes += len;
+            remapped_count++;
+        }
+        close(fd);
+    }
+
+    return pack_result(remapped_bytes, remapped_count);
+}
+
+/*
+ * 纯 C 单次快速扫描 /proc/self/smaps 统计四项核心 PSS（单位 MB，饱和至 0..65535）：
+ * bit[0..15]  = libc_malloc
+ * bit[16..31] = dalvik-main space
+ * bit[32..47] = base.vdex
+ * bit[48..63] = quickjs
+ */
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeReadSmapsQuickStats(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    FILE* fp = fopen("/proc/self/smaps", "r");
+    if (!fp) return -1;
+
+    uint64_t kb_libc = 0;
+    uint64_t kb_dalvik = 0;
+    uint64_t kb_vdex = 0;
+    uint64_t kb_quickjs = 0;
+    int bucket = 0; /* 0=other, 1=libc_malloc, 2=dalvik-main, 3=base.vdex, 4=quickjs */
+
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "Pss:", 4) == 0) {
+            if (bucket != 0) {
+                unsigned long long kb = 0;
+                if (sscanf(line + 4, "%llu", &kb) == 1) {
+                    if (bucket == 1) kb_libc += kb;
+                    else if (bucket == 2) kb_dalvik += kb;
+                    else if (bucket == 3) kb_vdex += kb;
+                    else if (bucket == 4) kb_quickjs += kb;
+                }
+            }
+            continue;
+        }
+        /* 仅当行首符合十六进制地址映射头格式时切换 bucket */
+        char c0 = line[0];
+        if (((c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'f')) && strchr(line, '-') != NULL) {
+            if (strstr(line, "libc_malloc") != NULL || strstr(line, "scudo") != NULL) {
+                bucket = 1;
+            } else if (strstr(line, "dalvik-main space") != NULL) {
+                bucket = 2;
+            } else if (strstr(line, "base.vdex") != NULL) {
+                bucket = 3;
+            } else if (strstr(line, "quickjs") != NULL) {
+                bucket = 4;
+            } else {
+                bucket = 0;
+            }
+        }
+    }
+    fclose(fp);
+
+    uint64_t packed = sat_u16_mb(kb_libc)
+                    | (sat_u16_mb(kb_dalvik) << 16)
+                    | (sat_u16_mb(kb_vdex) << 32)
+                    | (sat_u16_mb(kb_quickjs) << 48);
+    return (jlong)packed;
+}
+
+JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeConfigureAllocator(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    pthread_once(&g_alloc_once, init_alloc_symbols);
+    if (!g_mallopt) return 0;
+    jint mask = 0;
+    if (g_mallopt(SCUDO_M_DECAY_TIME, 0) != 0) {
+        mask |= 1;
+    }
+    if (g_mallopt(SCUDO_M_CACHE_COUNT_MAX, SCUDO_SEC_COUNT_LIMIT) != 0) {
+        mask |= 2;
+    }
+    if (g_mallopt(SCUDO_M_CACHE_SIZE_MAX, SCUDO_SEC_SIZE_LIMIT) != 0) {
+        mask |= 4;
+    }
+    return mask;
+}
+
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativePurgeAllocator(JNIEnv* env, jclass cls) {
     (void)env;
     (void)cls;
     return purge_allocator_internal();
 }
 
 /*
- * deep == 0（前台）：跳过文件 madvise，仅做分配器空页回收。
- * deep == 1（退后台）：扫描 /proc/self/smaps + /proc/self/pagemap，仅对纯文件 Clean 页执行 MADV_DONTNEED，
- * 随后执行分配器空页回收。返回低 24 位 dn_kb、高 24 位（bit 24..47）skipped_dirty_pages。
+ * mode == 0：仅分配器空页回收
+ * mode == 1：前台假退后台（vdex/r--p + 避让热解码/网络库的零脏页 r-xp + 跨包零脏页）
+ * mode == 2：真退后台（vdex/r--p + 全包零脏页 r-xp + 跨包零脏页）
+ * mode == 3：前台 10s 极速零 IO 纯净冷页微收割（仅收 Private_Dirty==0 整段 + M_PURGE_ALL，耗时 < 2ms）
  */
-jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNIEnv* env, jclass cls, jboolean deep) {
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPagesEx(JNIEnv* env, jclass cls, jint mode) {
     (void)env;
     (void)cls;
-    if (deep == 0) {
+    if (mode <= 0) {
         purge_allocator_internal();
         return 0;
     }
@@ -430,7 +1062,7 @@ jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNI
         return -1;
     }
 
-    int pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    int pm_fd = (mode == 3) ? -1 : open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     long ps = sysconf(_SC_PAGESIZE);
     uint64_t page_size = (ps > 0) ? (uint64_t)ps : 4096ULL;
 
@@ -464,7 +1096,7 @@ jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNI
             if (in_vma) {
                 process_vma(
                     cur_start, cur_end, cur_offset, cur_perms, cur_path,
-                    cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
+                    (int)mode, cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
                     &total_dn_bytes, &skipped_dirty_pages
                 );
             }
@@ -498,7 +1130,7 @@ jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNI
         } else if (strncmp(line, "VmFlags:", 8) == 0) {
             process_vma(
                 cur_start, cur_end, cur_offset, cur_perms, cur_path,
-                cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
+                (int)mode, cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
                 &total_dn_bytes, &skipped_dirty_pages
             );
             in_vma = 0;
@@ -508,7 +1140,7 @@ jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNI
     if (in_vma) {
         process_vma(
             cur_start, cur_end, cur_offset, cur_perms, cur_path,
-            cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
+            (int)mode, cur_has_dirty, cur_dirty_kb, page_size, pm_fd,
             &total_dn_bytes, &skipped_dirty_pages
         );
     }
@@ -520,4 +1152,8 @@ jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNI
 
     purge_allocator_internal();
     return pack_result(total_dn_bytes, skipped_dirty_pages);
+}
+
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPages(JNIEnv* env, jclass cls, jboolean deep) {
+    return Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPagesEx(env, cls, deep ? 2 : 0);
 }

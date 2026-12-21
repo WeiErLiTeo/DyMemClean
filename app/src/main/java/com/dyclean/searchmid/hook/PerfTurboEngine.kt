@@ -237,6 +237,8 @@ object PerfTurboEngine {
         if (hookCaijingPitayaDisable(cl)) hookedSilentPlugins++
         if (hookCjSilentPreload(cl)) hookedSilentPlugins++
         if (hookNleFeatureBitsLazyGuard(cl)) hookedSilentPlugins++
+        if (hookEcommerceAndMallDisable(cl)) hookedSilentPlugins++
+        if (hookAmapBackgroundLocationDisable(cl)) hookedSilentPlugins++
         hookVeNativeLoadProbe(cl)
         hookHiveCjProbe(cl)
 
@@ -247,9 +249,9 @@ object PerfTurboEngine {
         HostRuntime.log(
             LogLevel.INFO,
             "PERF",
-            "极致性能瘦身引擎（PerfTurbo v3.5.1）已挂载",
+            "极致性能瘦身引擎（PerfTurbo v5.2.0）已挂载",
             "遥测/ALog $hookedTelemetry · 端智能/P2P $hookedPitaya · 广告/金币 $hookedAdLucky · " +
-                "静默插件拦截 $hookedSilentPlugins · TTWeb降级=${if (ttWebHooked) "ON" else "OFF"} · " +
+                "静默插件/电商/定位 $hookedSilentPlugins · TTWeb降级=${if (ttWebHooked) "ON" else "OFF"} · " +
                 "搜索图文全屏=${if (photoFullscreenHooked) "ON" else "OFF"}"
         )
     }
@@ -908,8 +910,24 @@ object PerfTurboEngine {
                 count++
             }
         }
-        // v3.5.1：补封 GlobalProxyLancet.LLLIIII("bmf_hydra_lite")（X.1Zv3.<clinit> 真实加载入口，仅拦截该库）
+        runCatching {
+            val benchPort = XposedHelpers.findClassIfExists(
+                "com.benchmark.runtime.nativePort.ByteBenchContextPort",
+                cl
+            ) ?: return@runCatching
+            listOf("nativeInit", "nativeInitAsync", "native_init", "native_initAsync").forEach { m ->
+                XposedBridge.hookAllMethods(benchPort, m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        applySafeDefaultReturn(param)
+                        HostRuntime.recordPerfTaskBlocked("[省电/禁跑分Native] ByteBenchContextPort.$m")
+                    }
+                }).also { if (it.isNotEmpty()) count++ }
+            }
+        }
+        // v4.1.0：扩展 GlobalProxyLancet.LLLIIII 拦截集合（保留 bmf_hydra_lite 并新增端侧大模型/跑分库，绝不碰风控库）
         if (isDouyin41501()) {
+            val blockedSoLibs = setOf("bmf_hydra_lite", "bytennllm", "bytennllm-jni", "bytebench")
             runCatching {
                 val lancetCls = XposedHelpers.findClassIfExists(GLOBAL_PROXY_LANCET, cl) ?: return@runCatching
                 val lllM = XposedHelpers.findMethodExactIfExists(lancetCls, "LLLIIII", String::class.java)
@@ -919,14 +937,124 @@ object PerfTurboEngine {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             if (!pitayaDisabled) return
                             val libName = param.args?.firstOrNull() as? String ?: return
-                            if (libName != "bmf_hydra_lite") return
+                            if (libName !in blockedSoLibs) return
                             // 必须通过 param.throwable 抛回，避免直接 throw 被 XposedBridge 吞掉放行原方法
-                            param.throwable = UnsatisfiedLinkError("bmf_hydra_lite disabled by DySearchClean")
-                            HostRuntime.recordPerfTaskBlocked("[省电/禁视频BMF超分] GlobalProxyLancet.LLLIIII(bmf_hydra_lite)")
+                            param.throwable = UnsatisfiedLinkError("$libName disabled by DySearchClean")
+                            HostRuntime.recordPerfTaskBlocked("[省电/禁原生库] GlobalProxyLancet.LLLIIII($libName)")
                         }
                     })
                     count++
                 }
+            }
+        }
+        return count > 0
+    }
+
+    /**
+     * v4.1.0：精准阻断电商 SDK、商城红点、电商反馈监控与动态优化初始化入口（绝不触碰 verify.zijieapi.com 与 ECSdk.getService）
+     */
+    private fun hookEcommerceAndMallDisable(cl: ClassLoader): Boolean {
+        val targets = listOf(
+            "com.bytedance.android.ec.sdk.initalizer.ECInitializer" to listOf("init"),
+            "com.ss.android.ugc.aweme.commerce.sdk.service.XTabMallDotService" to listOf("LIZ"),
+            "com.bytedance.android.shopping.events.ECGoodsApiFeedbackMonitor" to listOf("LJIIIIZZ", "LJIIL"),
+            "com.ss.android.ugc.aweme.commerce.sdk.service.initializer.ECHostDynamicOptInitializer" to listOf("init")
+        )
+        var count = 0
+        targets.forEach { (clsName, methods) ->
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                val simple = cls.simpleName
+                methods.forEach { m ->
+                    XposedBridge.hookAllMethods(cls, m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!adLuckyDisabled && !pitayaDisabled) return
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[去电商/商城] $simple.$m")
+                        }
+                    }).also { if (it.isNotEmpty()) count++ }
+                }
+            }
+        }
+        return count > 0
+    }
+
+    private fun isExplicitLocationCall(): Boolean {
+        val trace = Thread.currentThread().stackTrace
+        for (el in trace) {
+            val cn = el.className
+            if (cn.contains("Publish", ignoreCase = true) ||
+                cn.contains("Poi", ignoreCase = true) ||
+                cn.contains("LocationActivity", ignoreCase = true) ||
+                cn.contains("MapActivity", ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * v4.1.0：阻断非显式定位场景下的高德后台定位与常驻 APSService。
+     */
+    private fun hookAmapBackgroundLocationDisable(cl: ClassLoader): Boolean {
+        var count = 0
+        runCatching {
+            val clientCls = XposedHelpers.findClassIfExists("com.amap.api.location.AMapLocationClient", cl)
+                ?: return@runCatching
+            listOf("startLocation", "enableBackgroundLocation", "startAssistantLocation").forEach { m ->
+                XposedBridge.hookAllMethods(clientCls, m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!telemetryMuted) return
+                        if (isExplicitLocationCall()) return
+                        applySafeDefaultReturn(param)
+                        HostRuntime.recordPerfTaskBlocked("[禁高德后台定位] AMapLocationClient.$m")
+                    }
+                }).also { if (it.isNotEmpty()) count++ }
+            }
+        }
+        runCatching {
+            val svcCls = XposedHelpers.findClassIfExists("com.amap.api.location.APSService", cl)
+                ?: return@runCatching
+            XposedBridge.hookAllMethods(svcCls, "onStartCommand", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!telemetryMuted) return
+                    if (isExplicitLocationCall()) return
+                    (param.thisObject as? android.app.Service)?.let { svc ->
+                        runCatching { svc.stopSelf() }
+                    }
+                    param.result = android.app.Service.START_NOT_STICKY
+                    HostRuntime.recordPerfTaskBlocked("[禁高德常驻服务] APSService.onStartCommand")
+                }
+            }).also { if (it.isNotEmpty()) count++ }
+            XposedBridge.hookAllMethods(svcCls, "onBind", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!telemetryMuted) return
+                    if (isExplicitLocationCall()) return
+                    (param.thisObject as? android.app.Service)?.let { svc ->
+                        runCatching { svc.stopSelf() }
+                    }
+                    param.result = null
+                    HostRuntime.recordPerfTaskBlocked("[禁高德常驻服务] APSService.onBind")
+                }
+            }).also { if (it.isNotEmpty()) count++ }
+        }
+        runCatching {
+            val ctxImplCls = XposedHelpers.findClassIfExists("android.app.ContextImpl", cl)
+                ?: return@runCatching
+            listOf("bindServiceCommon", "bindService").forEach { mName ->
+                XposedBridge.hookAllMethods(ctxImplCls, mName, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!telemetryMuted) return
+                        val args = param.args ?: return
+                        val intent = args.firstOrNull { it is android.content.Intent } as? android.content.Intent
+                            ?: return
+                        if (intent.component?.className != "com.amap.api.location.APSService") return
+                        if (isExplicitLocationCall()) return
+                        param.result = false
+                        HostRuntime.recordPerfTaskBlocked("[禁高德常驻服务] ContextImpl.bindService(APSService)")
+                    }
+                }).also { if (it.isNotEmpty()) count++ }
             }
         }
         return count > 0
@@ -941,13 +1069,19 @@ object PerfTurboEngine {
         var count = 0
         runCatching {
             val ecgCls = XposedHelpers.findClassIfExists(ECG_SERVICE_IMPL, cl) ?: return@runCatching
-            listOf("init", "start", "record", "report", "LIZ", "LIZIZ").forEach { m ->
-                XposedBridge.hookAllMethods(ecgCls, m, object : XC_MethodHook() {
+            val blockedEcgMethods = setOf("init", "initEcg", "start", "record", "report", "LIZ", "LIZIZ")
+            ecgCls.declaredMethods.forEach { method ->
+                if (method.name !in blockedEcgMethods || Modifier.isStatic(method.modifiers)) return@forEach
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (!telemetryMuted) return
                         applySafeDefaultReturn(param)
+                        if (method.name == "initEcg") {
+                            HostRuntime.recordPerfTaskBlocked("[禁ECG追踪库] EcgServiceImpl.initEcg")
+                        }
                     }
-                }).also { if (it.isNotEmpty()) count++ }
+                })
+                count++
             }
         }
         var abSyncHooked = false

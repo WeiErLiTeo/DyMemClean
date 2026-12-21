@@ -31,6 +31,9 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         // Only hook Douyin's main UI process to avoid unnecessary work in push/daemon processes
         if (lpparam.processName != lpparam.packageName) return
 
+        // v4.1.0：最早时机在抖音进程内伪装为 OPPO A5（PBAM00），不改系统全局属性或 ABI/FINGERPRINT
+        runCatching { ExtremeMemSlimmer.applyOppoA5BuildSpoofEarly() }
+
         val hostApkPath = lpparam.appInfo?.sourceDir ?: ""
 
         XposedHelpers.findAndHookMethod(

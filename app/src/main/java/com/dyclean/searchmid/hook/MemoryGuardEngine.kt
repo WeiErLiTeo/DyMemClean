@@ -76,10 +76,13 @@ object MemoryGuardEngine {
     private const val BD_WEB_AUTH_ACTIVITY_1 = "com.bytedance.sdk.account.bdopen.impl.BaseBDWebAuthorizeActivity"
     private const val BD_WEB_AUTH_ACTIVITY_2 = "tt.com.bytedance.sdk.account.bdopen.impl.BaseBDWebAuthorizeActivity"
     private const val SEARCH_RESULT_ACTIVITY = "com.ss.android.ugc.aweme.search.activity.SearchResultActivity"
+    private const val SEARCH_MIDDLE_ACTIVITY = "com.ss.android.ugc.aweme.search.activity.SearchMiddleActivity"
     private const val ULTRA_DETAIL_ACTIVITY = "com.ss.android.ugc.aweme.detail.ultra.ui.UltraDetailActivity"
     private const val ULTRA_DETAIL_FEED_FRAGMENT = "com.ss.android.ugc.aweme.detail.ultra.ui.UltraDetailFeedFragment"
     private const val DETAIL_ACTIVITY = "com.ss.android.ugc.aweme.detail.ui.DetailActivity"
     private const val DETAIL_FRAGMENT = "com.ss.android.ugc.aweme.detail.ui.DetailFragment"
+    private const val FLOW_PAGE_ACTIVITY = "com.bytedance.ies.ugc.aweme.photos.detail.flow.page.FlowPageActivity"
+    private const val USER_PROFILE_ACTIVITY = "com.ss.android.ugc.aweme.profile.ui.UserProfileActivity"
     private const val CHAT_ROOM_ACTIVITY = "com.ss.android.ugc.aweme.im.business.chat.root.ChatRoomActivity"
     private const val ANNIEX_HOST_ACTIVITY = "com.bytedance.android.anniex.container.AnnieXHostActivity"
     private const val EC_SEARCH_ENTER_VM = "com.ss.android.ugc.aweme.discover.viewmodel.ECSearchEnterViewModel"
@@ -127,8 +130,79 @@ object MemoryGuardEngine {
         ULTRA_DETAIL_ACTIVITY,
         DETAIL_ACTIVITY,
         CHAT_ROOM_ACTIVITY,
-        ANNIEX_HOST_ACTIVITY
+        ANNIEX_HOST_ACTIVITY,
+        SEARCH_RESULT_ACTIVITY,
+        SEARCH_MIDDLE_ACTIVITY,
+        FLOW_PAGE_ACTIVITY,
+        USER_PROFILE_ACTIVITY
     )
+
+    private val PAGE_RETURN_TRIGGER_CLASSES = setOf(
+        SEARCH_RESULT_ACTIVITY,
+        SEARCH_MIDDLE_ACTIVITY,
+        ULTRA_DETAIL_ACTIVITY,
+        DETAIL_ACTIVITY,
+        USER_PROFILE_ACTIVITY,
+        FLOW_PAGE_ACTIVITY
+    )
+
+    // 全量 144 个 Yue.* (com.yuexin.panel) 静态 UI/集合持有类（通过 findLoadedClass 零 <clinit> 风险扫描）
+    private val YUE_ALL_STATIC_HOLDER_CLASSES = arrayOf(
+        "Yue.\u06e5\u06df\u06e0\u06df\u06e3", "Yue.\u06e5\u06df\u06e0\u06e4\u06e3", "Yue.\u06e5\u06df\u06e0\u06e5\u06e0", "Yue.\u06e5\u06df\u06e1\u06df\u06df",
+        "Yue.\u06e5\u06df\u06e1\u06e1", "Yue.\u06e5\u06df\u06e1\u06e4\u06e0", "Yue.\u06e5\u06df\u06e1\u06e5\u06df", "Yue.\u06e5\u06df\u06e1\u06e8\u06e5\$\u06e5\u06df",
+        "Yue.\u06e5\u06df\u06e2\u06df\u06e4", "Yue.\u06e5\u06df\u06e2\u06e0\u06e4\$\u06e5\u06df\u06df\u06df\u06e5", "Yue.\u06e5\u06df\u06e2\u06e1\u06e3", "Yue.\u06e5\u06df\u06e2\u06e1\u06e8",
+        "Yue.\u06e5\u06df\u06e2\u06e7\u06e8", "Yue.\u06e5\u06df\u06e3\u06df", "Yue.\u06e5\u06df\u06e3\u06e0\u06e0", "Yue.\u06e5\u06df\u06e4\u06e1\u06e1",
+        "Yue.\u06e5\u06df\u06e4\u06e2\u06e2", "Yue.\u06e5\u06df\u06e4\u06e5\u06df", "Yue.\u06e5\u06df\u06e5\u06e3\u06e4", "Yue.\u06e5\u06df\u06e5\u06e7\u06e6",
+        "Yue.\u06e5\u06df\u06e6\u06e0\u06df", "Yue.\u06e5\u06df\u06e6\u06e3", "Yue.\u06e5\u06df\u06e6\u06e7\u06e1", "Yue.\u06e5\u06df\u06e6\u06e7\u06e4",
+        "Yue.\u06e5\u06df\u06e8\u06df\u06e3", "Yue.\u06e5\u06df\u06e8\u06e1\u06e7", "Yue.\u06e5\u06df\u06e8\u06e3\u06e5", "Yue.\u06e5\u06df\u06e8\u06e4\u06e2\$\u06e5\u06df\u06df\u06df\u06e0",
+        "Yue.\u06e5\u06df\u06e8\u06e4\u06e2\$\u06e5\u06df\u06df\u06df\u06e2", "Yue.\u06e5\u06df\u06e8\u06e6\u06e1", "Yue.\u06e5\u06df\u06e8\u06e8\u06e2", "Yue.\u06e5\u06e0\u06df\u06e8\u06e3",
+        "Yue.\u06e5\u06e0\u06e0\u06e1\u06e6", "Yue.\u06e5\u06e0\u06e0\u06e3\u06e4", "Yue.\u06e5\u06e0\u06e0\u06e3\u06e7", "Yue.\u06e5\u06e0\u06e0\u06e3\u06e8",
+        "Yue.\u06e5\u06e0\u06e0\u06e6\u06e5", "Yue.\u06e5\u06e0\u06e1\u06e4\u06e2", "Yue.\u06e5\u06e0\u06e1\u06e6\u06df", "Yue.\u06e5\u06e0\u06e1\u06e6\u06e1",
+        "Yue.\u06e5\u06e0\u06e1\u06e6\u06e3", "Yue.\u06e5\u06e0\u06e2\u06e3\u06e1\$\u06e5\u06df\u06df\u06df\u06e2", "Yue.\u06e5\u06e0\u06e2\u06e6\u06e3", "Yue.\u06e5\u06e0\u06e2\u06e7\u06e7",
+        "Yue.\u06e5\u06e0\u06e4\u06e2\u06e1", "Yue.\u06e5\u06e0\u06e4\u06e7\u06e7", "Yue.\u06e5\u06e0\u06e5\u06df\u06e1", "Yue.\u06e5\u06e0\u06e5\u06df\u06e7",
+        "Yue.\u06e5\u06e0\u06e6\u06df\u06e8", "Yue.\u06e5\u06e0\u06e6\u06e3\u06e1", "Yue.\u06e5\u06e0\u06e6\u06e3\u06e5", "Yue.\u06e5\u06e0\u06e7\u06df\u06e6",
+        "Yue.\u06e5\u06e0\u06e7\u06e0\u06e0", "Yue.\u06e5\u06e0\u06e7\u06e3", "Yue.\u06e5\u06e0\u06e7\u06e6\u06e6", "Yue.\u06e5\u06e0\u06e8\u06e1\u06e0",
+        "Yue.\u06e5\u06e0\u06e8\u06e6\u06e3", "Yue.\u06e5\u06e0\u06e8\u06e8\u06e5", "Yue.\u06e5\u06e1\u06df\u06e6\u06e0", "Yue.\u06e5\u06e1\u06df\u06e6\u06e7",
+        "Yue.\u06e5\u06e1\u06e0", "Yue.\u06e5\u06e1\u06e0\u06e1\u06e1", "Yue.\u06e5\u06e1\u06e0\u06e5\u06e3", "Yue.\u06e5\u06e1\u06e2\u06e2\u06e4",
+        "Yue.\u06e5\u06e1\u06e2\u06e3\u06e5", "Yue.\u06e5\u06e1\u06e3\u06e0\u06e0", "Yue.\u06e5\u06e1\u06e3\u06e1\u06e5", "Yue.\u06e5\u06e1\u06e4\u06df",
+        "Yue.\u06e5\u06e1\u06e4\u06e2\u06df", "Yue.\u06e5\u06e1\u06e4\u06e3\u06e6", "Yue.\u06e5\u06e1\u06e4\u06e4\u06e7", "Yue.\u06e5\u06e1\u06e4\u06e5\u06e1",
+        "Yue.\u06e5\u06e1\u06e4\u06e6\u06df", "Yue.\u06e5\u06e1\u06e5\u06e1\u06e0", "Yue.\u06e5\u06e1\u06e5\u06e7\u06df", "Yue.\u06e5\u06e1\u06e5\u06e7\u06e3\$\u06e5\u06df",
+        "Yue.\u06e5\u06e1\u06e6\u06e5\u06e2", "Yue.\u06e5\u06e1\u06e6\u06e6\u06e4", "Yue.\u06e5\u06e1\u06e7\u06e5\u06e1", "Yue.\u06e5\u06e1\u06e8\u06df\u06df",
+        "Yue.\u06e5\u06e1\u06e8\u06e2\$\u06e5", "Yue.\u06e5\u06e1\u06e8\u06e3\u06e7", "Yue.\u06e5\u06e1\u06e8\u06e5\u06e6", "Yue.\u06e5\u06e1\u06e8\u06e8\u06e7",
+        "Yue.\u06e5\u06e2\u06df\u06e2\u06e6", "Yue.\u06e5\u06e2\u06e0\u06e1\u06e8", "Yue.\u06e5\u06e2\u06e0\u06e2\u06e0", "Yue.\u06e5\u06e2\u06e0\u06e2\u06e1",
+        "Yue.\u06e5\u06e2\u06e1\u06e0\u06e4", "Yue.\u06e5\u06e2\u06e3\u06e6\u06e6", "Yue.\u06e5\u06e2\u06e4\u06e1\u06e0", "Yue.\u06e5\u06e2\u06e5\u06e4\u06e3",
+        "Yue.\u06e5\u06e2\u06e6\u06e1\u06df", "Yue.\u06e5\u06e2\u06e6\u06e2\u06e5", "Yue.\u06e5\u06e2\u06e6\u06e6\u06e5", "Yue.\u06e5\u06e2\u06e7\u06e0\u06e5",
+        "Yue.\u06e5\u06e3\u06df\u06e2\u06df", "Yue.\u06e5\u06e3\u06df\u06e2\u06e0\$\u06e5\u06df\u06df\$\u06e5\u06df\$\u06e5\$\u06e5", "Yue.\u06e5\u06e3\u06df\u06e3\u06e7", "Yue.\u06e5\u06e3\u06df\u06e4\u06df",
+        "Yue.\u06e5\u06e3\u06df\u06e5\u06e8", "Yue.\u06e5\u06e3\u06df\u06e6\u06df", "Yue.\u06e5\u06e3\u06e0\u06e2\u06df", "Yue.\u06e5\u06e3\u06e0\u06e8\u06df",
+        "Yue.\u06e5\u06e3\u06e0\u06e8\u06e2", "Yue.\u06e5\u06e3\u06e1\u06e2\u06e2", "Yue.\u06e5\u06e3\u06e2\u06e0\u06df", "Yue.\u06e5\u06e3\u06e2\u06e5\u06df\$\u06e5\u06df\u06df\u06df\u06e1",
+        "Yue.\u06e5\u06e3\u06e4\u06df\u06e8", "Yue.\u06e5\u06e3\u06e4\u06e0\u06e1", "Yue.\u06e5\u06e3\u06e4\u06e2\u06e6", "Yue.\u06e5\u06e3\u06e4\u06e6\u06e7",
+        "Yue.\u06e5\u06e3\u06e5\u06e8\u06df", "Yue.\u06e5\u06e3\u06e6\u06e8", "Yue.\u06e5\u06e3\u06e6\u06e8\u06df", "Yue.\u06e5\u06e3\u06e7\u06e1\u06e8",
+        "Yue.\u06e5\u06e3\u06e7\u06e8\u06e3", "Yue.\u06e5\u06e4\u06df\u06e6\u06e1", "Yue.\u06e5\u06e4\u06df\u06e7\u06df\$\u06e5\u06df", "Yue.\u06e5\u06e4\u06e0\u06e7\u06e6",
+        "Yue.\u06e5\u06e4\u06e0\u06e8\u06e4", "Yue.\u06e5\u06e4\u06e1\u06e4", "Yue.\u06e5\u06e4\u06e1\u06e6\u06df", "Yue.\u06e5\u06e4\u06e1\u06e6\u06e5",
+        "Yue.\u06e5\u06e4\u06e2\u06e0\u06e2\$\u06e5\u06df\u06df\u06df", "Yue.\u06e5\u06e4\u06e2\u06e0\u06e2\$\u06e5\u06df\u06df\u06df\u06e0\$\u06e5\u06df\u06df\u06df\u06e1\$\u06e5\u06df", "Yue.\u06e5\u06e4\u06e2\u06e1\u06e2\$\u06e5\u06df", "Yue.\u06e5\u06e4\u06e3\u06e2\u06e8",
+        "Yue.\u06e5\u06e4\u06e3\u06e3\u06e4", "Yue.\u06e5\u06e4\u06e3\u06e4", "Yue.\u06e5\u06e4\u06e3\u06e5\u06df", "Yue.\u06e5\u06e4\u06e4",
+        "Yue.\u06e5\u06e4\u06e4\u06e1\u06e3", "Yue.\u06e5\u06e4\u06e4\u06e1\u06e4", "Yue.\u06e5\u06e4\u06e4\u06e8\u06e2", "Yue.\u06e5\u06e4\u06e4\u06e8\u06e7\$\u06e5\u06df\u06df\u06e0\u06e7",
+        "Yue.\u06e5\u06e4\u06e5\u06e7\u06e3", "Yue.\u06e5\u06e4\u06e5\u06e7\u06e5", "Yue.\u06e5\u06e4\u06e7\u06e4\u06e3", "Yue.\u06e5\u06e4\u06e7\u06e4\u06e4",
+        "Yue.\u06e5\u06e4\u06e7\u06e4\u06e5", "Yue.\u06e5\u06e4\u06e7\u06e4\u06e6", "Yue.\u06e5\u06e4\u06e7\u06e4\u06e7", "Yue.\u06e5\u06e4\u06e7\u06e5\u06e0",
+        // 新增 44 个静态单例持有类（合计 188 类，穿透 Kotlin/Java 单例实例内嵌 Map/View）
+        "Yue.\u06e5\u06df\u06e0\u06e8\u06e6", "Yue.\u06e5\u06df\u06e2\u06e1\u06e7", "Yue.\u06e5\u06df\u06e3\u06df\u06e0", "Yue.\u06e5\u06df\u06e6\u06df\u06e1",
+        "Yue.\u06e5\u06df\u06e6\u06e2\u06e4", "Yue.\u06e5\u06df\u06e6\u06e4\u06e2\$\u06e5\u06df\u06df", "Yue.\u06e5\u06df\u06e7\u06e4\u06e1", "Yue.\u06e5\u06e0\u06e5\u06e4\u06df",
+        "Yue.\u06e5\u06e0\u06e8\u06e7\u06e8", "Yue.\u06e5\u06e1\u06e1\u06e2\u06e4", "Yue.\u06e5\u06e1\u06e1\u06e6\u06e8", "Yue.\u06e5\u06e1\u06e1\u06e6\u06e8\$\u06e5\u06df\u06df",
+        "Yue.\u06e5\u06e1\u06e3\u06e0\u06e2", "Yue.\u06e5\u06e1\u06e4\u06e3\u06e0", "Yue.\u06e5\u06e1\u06e4\u06e5\u06e6", "Yue.\u06e5\u06e1\u06e8\u06e5\u06e4",
+        "Yue.\u06e5\u06e2", "Yue.\u06e5\u06e2\u06df\u06df\u06e3", "Yue.\u06e5\u06e2\u06df\u06e0\u06e3", "Yue.\u06e5\u06e2\u06df\u06e8\u06e4",
+        "Yue.\u06e5\u06e2\u06e5\u06df\u06e8", "Yue.\u06e5\u06e2\u06e5\u06e5\u06e1", "Yue.\u06e5\u06e2\u06e5\u06e5\u06e2", "Yue.\u06e5\u06e2\u06e7\u06e0\u06e8",
+        "Yue.\u06e5\u06e2\u06e7\u06e1\u06e5", "Yue.\u06e5\u06e2\u06e8\u06e2\u06e3", "Yue.\u06e5\u06e3\u06e0\u06e6\u06e1", "Yue.\u06e5\u06e3\u06e2\u06e5\u06df\$\u06e5\u06df\u06df\u06df\u06e0",
+        "Yue.\u06e5\u06e3\u06e2\u06e5\u06e2", "Yue.\u06e5\u06e3\u06e2\u06e8\u06e2", "Yue.\u06e5\u06e3\u06e3\u06e1\u06e2", "Yue.\u06e5\u06e3\u06e4\u06e5\u06e8",
+        "Yue.\u06e5\u06e3\u06e5\u06e4\u06df", "Yue.\u06e5\u06e3\u06e5\u06e4\u06e2", "Yue.\u06e5\u06e3\u06e7\u06e1\u06e0", "Yue.\u06e5\u06e3\u06e7\u06e6\u06e6",
+        "Yue.\u06e5\u06e4\u06df\u06e4\u06e8", "Yue.\u06e5\u06e4\u06df\u06e8\u06df", "Yue.\u06e5\u06e4\u06e1\u06e2\u06e1", "Yue.\u06e5\u06e4\u06e1\u06e8\u06e6",
+        "Yue.\u06e5\u06e4\u06e2\u06e3", "Yue.\u06e5\u06e4\u06e3\u06e7\u06e1", "Yue.\u06e5\u06e4\u06e5\u06df\u06e4\$\u06e5\u06df", "Yue.\u06e5\u06e4\u06e5\u06e6\u06e8"
+    )
+    private val yueStaticFieldsCache = ConcurrentHashMap<String, List<Field>>()
+    private val yueInstanceFieldsCache = ConcurrentHashMap<String, List<Field>>()
+    @Volatile private var findLoadedClassMethod: Method? = null
+    private val findLoadedClassResolved = AtomicBoolean(false)
+    private const val OBF_415_LIVEDATA_HOLDER = "X.0aEN"
+    private const val YUE_KEEP_DETACHED_CAP = 4
 
     private const val SEARCH_ACTIVITY_PREFIX = "com.ss.android.ugc.aweme.search.activity.Search"
 
@@ -136,14 +210,15 @@ object MemoryGuardEngine {
     private const val CRITICAL_COOLDOWN_MS = 45_000L
     private const val MANUAL_TRIM_COOLDOWN_MS = 3_000L
     private const val BG_TRIM_COOLDOWN_MS = 20_000L
-    private const val NATIVE_SENTINEL_INTERVAL_MS = 20_000L
-    private const val NATIVE_SOFT_THRESHOLD_MB = 230L
-    private const val NATIVE_HIGH_THRESHOLD_MB = 310L
-    private const val NATIVE_SOFT_COOLDOWN_MS = 45_000L
-    private const val NATIVE_HIGH_COOLDOWN_MS = 60_000L
-    private const val FG_PSEUDO_BG_FIRST_DELAY_MS = 28_000L
-    private const val FG_PSEUDO_BG_COOLDOWN_MS = 40_000L
-    private const val FG_PSEUDO_BG_RSS_THRESHOLD_MB = 1_220L
+    private const val PAGE_RETURN_TRIM_COOLDOWN_MS = 6_000L
+    private const val NATIVE_SENTINEL_INTERVAL_MS = 12_000L
+    private const val NATIVE_SOFT_THRESHOLD_MB = 180L
+    private const val NATIVE_HIGH_THRESHOLD_MB = 240L
+    private const val NATIVE_SOFT_COOLDOWN_MS = 25_000L
+    private const val NATIVE_HIGH_COOLDOWN_MS = 35_000L
+    private const val FG_PSEUDO_BG_FIRST_DELAY_MS = 18_000L
+    private const val FG_PSEUDO_BG_COOLDOWN_MS = 18_000L
+    private const val FG_PSEUDO_BG_RSS_THRESHOLD_MB = 980L
 
     private val installed = AtomicBoolean(false)
     private val isTrimming = AtomicBoolean(false)
@@ -154,6 +229,7 @@ object MemoryGuardEngine {
     private val lastCriticalTrimAt = AtomicLong(0L)
     private val lastManualTrimAt = AtomicLong(0L)
     private val lastBgTrimAt = AtomicLong(0L)
+    private val lastPageReturnTrimAt = AtomicLong(0L)
     private val lastNativeSoftTrimAt = AtomicLong(0L)
     private val lastNativeHighTrimAt = AtomicLong(0L)
     private val lastPseudoBgTrimAt = AtomicLong(0L)
@@ -262,6 +338,14 @@ object MemoryGuardEngine {
 
     @Volatile
     private var mainActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var yueClassLoaderRef: WeakReference<ClassLoader>? = null
+
+    @Volatile
+    private var yueFinderUnhook: XC_MethodHook.Unhook? = null
+
+    private val yueFinderInstalled = AtomicBoolean(false)
 
     private fun findCachedMethod(
         cache: ConcurrentHashMap<Class<*>, MethodSlot>,
@@ -444,6 +528,7 @@ object MemoryGuardEngine {
 
         hookMiniAppPreloads(cl)
         hookPageDestroyLeaks(cl)
+        installYueClassLoaderFinder()
         registerLifecycleTracker(app, cl)
         startNativeAndIdleSentinel(app, cl)
         syncHprofDumpWatcherState(app)
@@ -453,8 +538,8 @@ object MemoryGuardEngine {
         HostRuntime.log(
             LogLevel.INFO,
             "LEAK",
-            "防套娃内存护卫（LeakGuard v3.7.1）已就绪",
-            "已启用前台假退后台瘦身(1.5GB封顶护栏)、UltraDetail/Detail全Panel碎树、Lazy穿透3层断链、Nita/LsIm清池与按需HPROF哨兵"
+            "防套娃内存护卫（LeakGuard v5.2.0）已就绪",
+            "已启用返回主页专项清场、Yue死对象止血、前台假退后台瘦身(1.5GB封顶护栏)、全Panel碎树、Lazy穿透3层断链与Nita/LsIm清池"
         )
     }
 
@@ -864,6 +949,64 @@ object MemoryGuardEngine {
                     }
                 })
             }
+        }
+
+        // 通用二级页 Fragment.onDestroyView 碎树断链（覆盖搜索、个人主页、图文流、合集、评论等全部非 Detail 专属 Fragment）
+        runCatching {
+            val baseFragCls = XposedHelpers.findClassIfExists("androidx.fragment.app.Fragment", cl) ?: return@runCatching
+            XposedHelpers.findAndHookMethod(baseFragCls, "onDestroyView", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val cfg = HostRuntime.config
+                    if (!cfg.leakGuardEnabled || !cfg.stripDestroyedViews) return
+                    val frag = param.thisObject ?: return
+                    val fcn = frag.javaClass.name
+                    if (fcn == ULTRA_DETAIL_FEED_FRAGMENT || fcn == DETAIL_FRAGMENT) return
+                    val act = runCatching {
+                        findCachedMethod(getActivityMethodCache, frag.javaClass, "getActivity", 0)?.invoke(frag) as? Activity
+                    }.getOrNull() ?: return
+                    if (!act.isFinishing && !act.isDestroyed) return
+                    if (!isStripEligibleOnDestroy(act)) return
+                    param.setObjectExtra("dyclean_gfrag_act", WeakReference(act))
+                    val rootView = runCatching {
+                        findCachedMethod(getViewMethodCache, frag.javaClass, "getView", 0)?.invoke(frag) as? View
+                    }.getOrNull() ?: return
+                    param.setObjectExtra("dyclean_gfrag_root", WeakReference(rootView))
+                    stripViewTreeRecursive(rootView, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                }
+
+                @Suppress("UNCHECKED_CAST")
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val cfg = HostRuntime.config
+                    if (!cfg.leakGuardEnabled || !cfg.stripDestroyedViews) return
+                    val frag = param.thisObject ?: return
+                    val actRef = param.getObjectExtra("dyclean_gfrag_act") as? WeakReference<Activity> ?: return
+                    val rootRef = param.getObjectExtra("dyclean_gfrag_root") as? WeakReference<View>
+                    val fragRef = WeakReference(frag)
+                    val fragSimple = frag.javaClass.simpleName
+                    mainHandler.postDelayed({
+                        runCatching {
+                            val a = actRef.get() ?: return@runCatching
+                            if (!a.isDestroyed || a === foregroundActivityRef?.get()) return@runCatching
+                            if (!isStripEligibleOnDestroy(a)) return@runCatching
+                            val f = fragRef.get()
+                            if (f != null) {
+                                clearDestroyedFragmentFrameworkViews(f, a, getTrimTargetCache(cl))
+                            }
+                            val rv = rootRef?.get()
+                            if (rv != null && !rv.isAttachedToWindow) {
+                                val ownerAct = unwrapActivity(rv.context)
+                                if (ownerAct == null || ownerAct === a) {
+                                    val cnt = intArrayOf(0)
+                                    stripViewTreeRecursive(rv, depth = 0, strippedCounter = cnt, removeChildren = true)
+                                    if (cnt[0] > 0) {
+                                        HostRuntime.recordViewsStripped(fragSimple, cnt[0])
+                                    }
+                                }
+                            }
+                        }
+                    }, 450L)
+                }
+            })
         }
     }
 
@@ -1295,6 +1438,10 @@ object MemoryGuardEngine {
                             scheduleStripDestroyedViewTree(activity, cl)
                             clearImmLeakedActivityRefs(activity)
                         }
+                        val destroyedName = activity.javaClass.name
+                        if (destroyedName in PAGE_RETURN_TRIGGER_CLASSES) {
+                            schedulePageReturnTrimIfBackHome(app, cl, destroyedName, noActiveSearch)
+                        }
                     }
                     refreshTelemetryOnly()
                 }
@@ -1385,6 +1532,8 @@ object MemoryGuardEngine {
                 if (counter[0] > 0) {
                     HostRuntime.recordViewsStripped(actSimpleName, counter[0])
                 }
+                // 页死即斩：不等回主页或退后台，立即清除已销毁 Activity 在全量 Yue.* 静态容器中的僵尸强引用
+                cleanYuePluginDeadRefsSafely(aggressive = false)
                 // 400ms 碎树后 600ms（约销毁后 1000ms）补刀截断已销毁 Activity 业务视图强引用
                 mainHandler.postDelayed({
                     runCatching {
@@ -1769,8 +1918,13 @@ object MemoryGuardEngine {
             }
         }
 
-        // 解绑离屏 Lynx / Bullet 卡片容器
-        if (removeChildren && (clsName.contains("LynxView") || clsName.contains("BulletContainer"))) {
+        // 解绑离屏 Lynx / Bullet / AnnieX 卡片容器，释放关联 QuickJS 堆与渲染纹理
+        if (removeChildren && (
+                clsName.contains("LynxView") ||
+                    clsName.contains("BulletContainer") ||
+                    (clsName.contains("AnnieX") && clsName.contains("View"))
+                )
+        ) {
             runCatching {
                 findCachedMethod(destroyMethodCache, view.javaClass, "destroy", 0)?.invoke(view)
             }
@@ -1836,6 +1990,29 @@ object MemoryGuardEngine {
                     "首页 Feed 离屏缓存裁剪",
                     "模式=${if (isBackground) "退后台" else "前台"} | 裁剪=${prunedFeedViews[0]}"
                 )
+            }
+            // 退后台时同步清空后台二级页（SearchResultActivity / DetailActivity 等）离屏 RecycledViewPool，绝不销毁页面
+            if (isBackground) {
+                val fg = foregroundActivityRef?.get()
+                val bgTargets = synchronized(stackLock) {
+                    pruneDeadReferencesLocked()
+                    nestedStack.mapNotNull { it.get() }.filter {
+                        it !== act && it !== fg && !it.isFinishing && !it.isDestroyed
+                    }
+                }
+                bgTargets.forEach { bgAct ->
+                    runCatching {
+                        val bgRoot = bgAct.window?.decorView ?: bgAct.findViewById<View>(android.R.id.content)
+                            ?: return@runCatching
+                        clearRecyclerViewPoolsRecursive(
+                            view = bgRoot,
+                            depth = 0,
+                            visitedCounter = intArrayOf(0),
+                            isBackground = true,
+                            prunedFeedViews = intArrayOf(0)
+                        )
+                    }
+                }
             }
         }
     }
@@ -2078,6 +2255,577 @@ object MemoryGuardEngine {
                 HostRuntime.recordError("LEAK", "高压线裁剪旧套娃页失败: ${oldAct.javaClass.simpleName}", err)
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 3.5 二级页返回主页专项清场 + Yue.* 死对象精准止血 + 原生死 LiveData 观察者清理
+    // ------------------------------------------------------------------
+
+    /**
+     * 一次性轻量 Hook View.setOnClickListener 捕获 com.yuexin.panel (Yue.*) 的 ClassLoader，
+     * 命中后立即 unhook() 自动卸载，后续零开销。
+     */
+    private fun installYueClassLoaderFinder() {
+        if (!yueFinderInstalled.compareAndSet(false, true)) return
+        runCatching {
+            val unhook = XposedHelpers.findAndHookMethod(
+                View::class.java,
+                "setOnClickListener",
+                View.OnClickListener::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val listener = param.args?.firstOrNull() ?: return
+                        val cls = listener.javaClass
+                        if (cls.name.startsWith("Yue.")) {
+                            cls.classLoader?.let { yueCl ->
+                                yueClassLoaderRef = WeakReference(yueCl)
+                            }
+                            yueFinderUnhook?.let { runCatching { it.unhook() } }
+                            yueFinderUnhook = null
+                        }
+                    }
+                }
+            )
+            yueFinderUnhook = unhook
+        }
+    }
+
+    private fun resolveYueClassLoader(): ClassLoader? {
+        yueClassLoaderRef?.get()?.let { return it }
+        val app = HostRuntime.appContext as? Application ?: return null
+        return runCatching {
+            val f = XposedHelpers.findFieldIfExists(Application::class.java, "mActivityLifecycleCallbacks")
+                ?: return null
+            val list = f.get(app) as? List<*> ?: return null
+            for (item in list) {
+                val cls = item?.javaClass ?: continue
+                if (cls.name.startsWith("Yue.")) {
+                    val loader = cls.classLoader
+                    if (loader != null) {
+                        yueClassLoaderRef = WeakReference(loader)
+                        return loader
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    /**
+     * 从搜索/详情/个人页/图文流返回主页 650ms 后执行专项清场，避免返回主页仍长期挂着数百 MB 死资源。
+     */
+    private fun schedulePageReturnTrimIfBackHome(
+        app: Application,
+        cl: ClassLoader,
+        destroyedName: String,
+        noActiveSearch: Boolean
+    ) {
+        val appRef = WeakReference(app)
+        mainHandler.postDelayed({
+            runCatching {
+                val cfg = HostRuntime.config
+                if (!cfg.leakGuardEnabled || !cfg.heapAutoTrimEnabled) return@runCatching
+                if (startedActivityCount.get() <= 0) return@runCatching
+                val fg = foregroundActivityRef?.get() ?: return@runCatching
+                if (!isMainHostActivity(fg)) return@runCatching
+                val now = System.currentTimeMillis()
+                val prev = lastPageReturnTrimAt.get()
+                if (now - prev < PAGE_RETURN_TRIM_COOLDOWN_MS) return@runCatching
+                if (!lastPageReturnTrimAt.compareAndSet(prev, now)) return@runCatching
+
+                val hostApp = appRef.get() ?: return@runCatching
+                cleanYuePluginDeadRefsSafely(aggressive = true)
+                cleanHostDeadLiveDataObserversSafely(cl)
+                clearFrescoCachesSafely(cl, clearAll = true)
+                trimLynxMemorySafely(cl, aggressive = true)
+                clearNitaCacheExplicitly(cl)
+                cancelVideoPreloadsSafely(cl)
+                clearMainActivityRecycledViewPoolsSafely(isBackground = false)
+                if (noActiveSearch && isDouyin41501()) {
+                    runCatching {
+                        val cls = XposedHelpers.findClassIfExists(OBF_415_SEARCH_BULLET_POOL, cl) ?: return@runCatching
+                        val m = XposedHelpers.findMethodExactIfExists(cls, "LJ") ?: return@runCatching
+                        if (m.returnType == Void.TYPE) m.invoke(null)
+                    }
+                }
+                val simpleFrom = destroyedName.substringAfterLast('.')
+                backgroundWorker.execute {
+                    runCatching {
+                        ExtremeMemSlimmer.triggerExtremeShrink(
+                            "退出二级页返回主页专项收缩($simpleFrom)",
+                            deep = true,
+                            includeHotRxp = false
+                        )
+                    }
+                }
+                HostRuntime.log(
+                    LogLevel.HIT,
+                    "LEAK",
+                    "退出二级页返回主页专项清场",
+                    "来源=$simpleFrom | noActiveSearch=$noActiveSearch"
+                )
+            }
+        }, 650L)
+    }
+
+    private fun getFindLoadedClassMethod(): Method? {
+        if (findLoadedClassResolved.compareAndSet(false, true)) {
+            findLoadedClassMethod = runCatching {
+                ClassLoader::class.java.getDeclaredMethod("findLoadedClass", String::class.java).apply {
+                    isAccessible = true
+                }
+            }.getOrNull()
+        }
+        return findLoadedClassMethod
+    }
+
+    private fun isYueUiOrContainerType(t: Class<*>, allowYueSingleton: Boolean): Boolean {
+        if (t.isPrimitive || t == String::class.java) return false
+        val tn = t.name
+        if (tn.contains("WeakHashMap") || tn.contains("EnumMap")) return false
+        if (allowYueSingleton && tn.startsWith("Yue.")) return true
+        return Activity::class.java.isAssignableFrom(t) ||
+            Context::class.java.isAssignableFrom(t) ||
+            View::class.java.isAssignableFrom(t) ||
+            (t.isArray && !t.componentType!!.isPrimitive && (
+                View::class.java.isAssignableFrom(t.componentType!!) ||
+                    Activity::class.java.isAssignableFrom(t.componentType!!) ||
+                    Context::class.java.isAssignableFrom(t.componentType!!)
+                )) ||
+            java.util.Map::class.java.isAssignableFrom(t) ||
+            java.util.Collection::class.java.isAssignableFrom(t) ||
+            SparseArray::class.java.isAssignableFrom(t)
+    }
+
+    private fun getYueCandidateStaticFields(cls: Class<*>): List<Field> {
+        val cn = cls.name
+        yueStaticFieldsCache[cn]?.let { return it }
+        val resolved = runCatching {
+            cls.declaredFields.mapNotNull { f ->
+                if (!Modifier.isStatic(f.modifiers)) return@mapNotNull null
+                if (!isYueUiOrContainerType(f.type, allowYueSingleton = true)) return@mapNotNull null
+                runCatching { f.isAccessible = true }
+                f
+            }
+        }.getOrDefault(emptyList())
+        yueStaticFieldsCache.putIfAbsent(cn, resolved)
+        return resolved
+    }
+
+    private fun getYueCandidateInstanceFields(cls: Class<*>): List<Field> {
+        val cn = cls.name
+        yueInstanceFieldsCache[cn]?.let { return it }
+        val resolved = runCatching {
+            val out = ArrayList<Field>(8)
+            var cur: Class<*>? = cls
+            var depth = 0
+            while (cur != null && depth < 3) {
+                if (!cur.name.startsWith("Yue.")) break
+                cur.declaredFields.forEach { f ->
+                    if (Modifier.isStatic(f.modifiers)) return@forEach
+                    if (!isYueUiOrContainerType(f.type, allowYueSingleton = false)) return@forEach
+                    runCatching { f.isAccessible = true }
+                    out.add(f)
+                }
+                cur = cur.superclass
+                depth++
+            }
+            out
+        }.getOrDefault(emptyList())
+        yueInstanceFieldsCache.putIfAbsent(cn, resolved)
+        return resolved
+    }
+
+    private fun stripYueDeadUiAsset(obj: Any?, fgAct: Activity?) {
+        if (obj == null) return
+        if (obj is View) {
+            if (!obj.isAttachedToWindow) {
+                val ownerAct = unwrapActivity(obj.context)
+                if (ownerAct == null || (ownerAct.isDestroyed && ownerAct !== fgAct)) {
+                    stripViewTreeRecursive(obj, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                }
+            }
+            return
+        }
+        val cn = obj.javaClass.name
+        if (isSystemOrFrameworkClass(cn) || obj is String || obj is Number || obj is Boolean) return
+        val fields = getCachedBusinessFields(obj.javaClass)
+        var checked = 0
+        for (f in fields) {
+            if (checked >= 8) break
+            checked++
+            val v = runCatching { f.get(obj) }.getOrNull() ?: continue
+            if (v is View && !v.isAttachedToWindow) {
+                val ownerAct = unwrapActivity(v.context)
+                if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) {
+                    stripViewTreeRecursive(v, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * 针对全量 144 个 Yue.* (com.yuexin.panel) 静态容器类执行死对象外科止血：
+     * - 通过 ClassLoader.findLoadedClass 仅访问已加载类，绝不触发 <clinit>；
+     * - 绝不删除任何配置项、字符串、续火/语音/评论设置或活跃/附着中 View 与 Application Context；
+     * - 必删关联已销毁 Activity (state==2) 的僵尸条目（顺手拆离屏 View DraweeController）；
+     * - aggressive && size > 4 时清除超出 4 条的纯离屏旧条目 (state==1)。
+     */
+    private fun cleanYuePluginDeadRefsSafely(aggressive: Boolean) {
+        val yueCl = resolveYueClassLoader() ?: return
+        val findLoaded = getFindLoadedClassMethod() ?: return
+        val fgAct = foregroundActivityRef?.get()
+        var loadedCls = 0
+        var deadCnt = 0
+        var detCnt = 0
+
+        fun isImmutableContainerName(clsName: String): Boolean {
+            return clsName.contains("Unmodifiable") ||
+                clsName.contains("Empty") ||
+                clsName.contains("Singleton") ||
+                clsName.contains("Immutable") ||
+                clsName.contains("Arrays\$ArrayList")
+        }
+
+        fun cleanMutableMap(rawMap: MutableMap<*, *>) {
+            val mName = rawMap.javaClass.name
+            if (isImmutableContainerName(mName) || mName.contains("WeakHashMap") || mName.contains("EnumMap")) return
+            val doClean: () -> Unit = {
+                if (rawMap.isNotEmpty()) {
+                    val it1 = rawMap.entries.iterator()
+                    while (it1.hasNext()) {
+                        val entry = it1.next()
+                        val v = entry.value
+                        val k = entry.key
+                        val st = maxOf(
+                            classifyYueEntryState(v, fgAct),
+                            classifyYueEntryState(k, fgAct)
+                        )
+                        if (st == 2) {
+                            stripYueDeadUiAsset(v, fgAct)
+                            stripYueDeadUiAsset(k, fgAct)
+                            runCatching { it1.remove() }
+                            deadCnt++
+                        }
+                    }
+                    if (aggressive && rawMap.size > YUE_KEEP_DETACHED_CAP) {
+                        val it2 = rawMap.entries.iterator()
+                        while (rawMap.size > YUE_KEEP_DETACHED_CAP && it2.hasNext()) {
+                            val entry = it2.next()
+                            val v = entry.value
+                            val k = entry.key
+                            val st = maxOf(
+                                classifyYueEntryState(v, fgAct),
+                                classifyYueEntryState(k, fgAct)
+                            )
+                            if (st == 1) {
+                                stripYueDeadUiAsset(v, fgAct)
+                                runCatching { it2.remove() }
+                                detCnt++
+                            }
+                        }
+                    }
+                }
+            }
+            if (mName.contains("Synchronized")) {
+                synchronized(rawMap) { doClean() }
+            } else {
+                doClean()
+            }
+        }
+
+        fun cleanMutableCollection(col: MutableCollection<*>) {
+            val cName = col.javaClass.name
+            if (isImmutableContainerName(cName)) return
+            val doClean: () -> Unit = {
+                if (col.isNotEmpty()) {
+                    val it1 = col.iterator()
+                    while (it1.hasNext()) {
+                        val item = it1.next()
+                        if (classifyYueEntryState(item, fgAct) == 2) {
+                            stripYueDeadUiAsset(item, fgAct)
+                            runCatching { it1.remove() }
+                            deadCnt++
+                        }
+                    }
+                    if (aggressive && col.size > YUE_KEEP_DETACHED_CAP) {
+                        val it2 = col.iterator()
+                        while (col.size > YUE_KEEP_DETACHED_CAP && it2.hasNext()) {
+                            val item = it2.next()
+                            if (classifyYueEntryState(item, fgAct) == 1) {
+                                stripYueDeadUiAsset(item, fgAct)
+                                runCatching { it2.remove() }
+                                detCnt++
+                            }
+                        }
+                    }
+                }
+            }
+            if (cName.contains("Synchronized")) {
+                synchronized(col) { doClean() }
+            } else {
+                doClean()
+            }
+        }
+
+        val visitedSingletons = IdentityHashMap<Any, Boolean>(32)
+
+        fun cleanHolderField(owner: Any?, f: Field, allowSingletonDescend: Boolean) {
+            runCatching {
+                val raw = f.get(owner) ?: return@runCatching
+                when {
+                    raw is Activity -> {
+                        if (raw.isDestroyed && raw !== fgAct) {
+                            f.set(owner, null)
+                            deadCnt++
+                        }
+                    }
+                    raw is View -> {
+                        if (!raw.isAttachedToWindow) {
+                            val ownerAct = unwrapActivity(raw.context)
+                            if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) {
+                                stripViewTreeRecursive(raw, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                                f.set(owner, null)
+                                deadCnt++
+                            }
+                        }
+                    }
+                    raw is Context -> {
+                        if (raw !is Application) {
+                            val ownerAct = unwrapActivity(raw)
+                            if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) {
+                                f.set(owner, null)
+                                deadCnt++
+                            }
+                        }
+                    }
+                    raw is Array<*> -> {
+                        for (idx in raw.indices) {
+                            val elem = raw[idx] ?: continue
+                            val st = classifyYueEntryState(elem, fgAct)
+                            if (st == 2) {
+                                stripYueDeadUiAsset(elem, fgAct)
+                                @Suppress("UNCHECKED_CAST")
+                                runCatching { (raw as Array<Any?>)[idx] = null }
+                                deadCnt++
+                            }
+                        }
+                    }
+                    raw is MutableMap<*, *> -> cleanMutableMap(raw)
+                    raw is MutableCollection<*> -> cleanMutableCollection(raw)
+                    raw is SparseArray<*> -> {
+                        if (raw.size() > 0) {
+                            for (idx in raw.size() - 1 downTo 0) {
+                                val elem = raw.valueAt(idx)
+                                val st = classifyYueEntryState(elem, fgAct)
+                                if (st == 2) {
+                                    stripYueDeadUiAsset(elem, fgAct)
+                                    raw.removeAt(idx)
+                                    deadCnt++
+                                } else if (aggressive && raw.size() > YUE_KEEP_DETACHED_CAP && st == 1) {
+                                    stripYueDeadUiAsset(elem, fgAct)
+                                    raw.removeAt(idx)
+                                    detCnt++
+                                }
+                            }
+                        }
+                    }
+                    allowSingletonDescend && raw.javaClass.name.startsWith("Yue.") -> {
+                        if (visitedSingletons.put(raw, true) == null) {
+                            val instFields = getYueCandidateInstanceFields(raw.javaClass)
+                            for (inf in instFields) {
+                                cleanHolderField(raw, inf, allowSingletonDescend = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (clsName in YUE_ALL_STATIC_HOLDER_CLASSES) {
+            val cls = runCatching { findLoaded.invoke(yueCl, clsName) as? Class<*> }.getOrNull() ?: continue
+            loadedCls++
+            val fields = getYueCandidateStaticFields(cls)
+            for (f in fields) {
+                cleanHolderField(null, f, allowSingletonDescend = true)
+            }
+        }
+
+        val removed = deadCnt + detCnt
+        if (removed > 0) {
+            HostRuntime.log(
+                LogLevel.HIT,
+                "LEAK",
+                "第三方缓存全量止血",
+                "扫描已加载=${loadedCls}类 | 清理=$removed (deadAct=$deadCnt, detached=$detCnt)"
+            )
+        }
+    }
+
+    /**
+     * 判定条目状态：
+     * 2 = 关联 Activity 已销毁（必删）；
+     * 1 = 关联 View 均已离屏（超出 4 条可删）；
+     * 0 = 活跃或非 UI 配置对象（绝不碰）。
+     */
+    private fun classifyYueEntryState(obj: Any?, fgAct: Activity?): Int {
+        if (obj == null) return 0
+        if (obj is Activity) {
+            return if (obj.isDestroyed && obj !== fgAct) 2 else 0
+        }
+        if (obj is Context) {
+            if (obj is Application) return 0
+            val ownerAct = unwrapActivity(obj)
+            return if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) 2 else 0
+        }
+        if (obj is View) {
+            val ownerAct = unwrapActivity(obj.context)
+            if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) return 2
+            return if (!obj.isAttachedToWindow) 1 else 0
+        }
+        if (obj is String || obj is Number || obj is Boolean || obj is Char ||
+            obj is Map<*, *> || obj is Collection<*> || obj is Enum<*>
+        ) {
+            return 0
+        }
+        val clsName = obj.javaClass.name
+        if (clsName.startsWith("java.") || clsName.startsWith("javax.") || clsName.startsWith("kotlin.")) {
+            return 0
+        }
+        val fieldsChecked = intArrayOf(0)
+        val viewStats = intArrayOf(0, 0) // [0]=totalViews, [1]=attachedViews
+        val deadActFound = booleanArrayOf(false)
+        scanYueObjectUiState(obj, fgAct, depth = 0, fieldsChecked = fieldsChecked, viewStats = viewStats, deadActFound = deadActFound)
+        if (deadActFound[0]) return 2
+        if (viewStats[0] > 0 && viewStats[1] == 0) return 1
+        return 0
+    }
+
+    private fun scanYueObjectUiState(
+        obj: Any,
+        fgAct: Activity?,
+        depth: Int,
+        fieldsChecked: IntArray,
+        viewStats: IntArray,
+        deadActFound: BooleanArray
+    ) {
+        if (depth > 1 || fieldsChecked[0] >= 16 || deadActFound[0]) return
+        var curCls: Class<*>? = obj.javaClass
+        var hDepth = 0
+        while (curCls != null && hDepth < 3 && fieldsChecked[0] < 16 && !deadActFound[0]) {
+            val cn = curCls.name
+            if (isSystemOrFrameworkClass(cn)) break
+            val fields = getCachedBusinessFields(curCls)
+            for (field in fields) {
+                if (fieldsChecked[0] >= 16 || deadActFound[0]) break
+                fieldsChecked[0]++
+                val v = runCatching { field.get(obj) }.getOrNull() ?: continue
+                when (v) {
+                    is Activity -> if (v.isDestroyed && v !== fgAct) deadActFound[0] = true
+                    is Context -> {
+                        if (v !is Application) {
+                            val ownerAct = unwrapActivity(v)
+                            if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) {
+                                deadActFound[0] = true
+                            }
+                        }
+                    }
+                    is View -> {
+                        val ownerAct = unwrapActivity(v.context)
+                        if (ownerAct != null && ownerAct.isDestroyed && ownerAct !== fgAct) {
+                            deadActFound[0] = true
+                        } else {
+                            viewStats[0]++
+                            if (v.isAttachedToWindow) viewStats[1]++
+                        }
+                    }
+                    else -> {
+                        if (depth == 0) {
+                            val vcn = v.javaClass.name
+                            if (vcn.contains("Presenter") || vcn.contains("ViewHolder") ||
+                                vcn.contains("FeedItem") || vcn.contains("Fragment")
+                            ) {
+                                scanYueObjectUiState(v, fgAct, depth = 1, fieldsChecked = fieldsChecked, viewStats = viewStats, deadActFound = deadActFound)
+                            }
+                        }
+                    }
+                }
+            }
+            curCls = curCls.superclass
+            hDepth++
+        }
+    }
+
+    /**
+     * 清理抖音原生 41.5.0 X.0aEN.LIZIZ (MutableLiveData) 中已进入 DESTROYED 状态的残留观察者。
+     */
+    private fun cleanHostDeadLiveDataObserversSafely(cl: ClassLoader) {
+        if (!isDouyin41501()) return
+        runOnMainThread {
+            runCatching {
+                val holderCls = XposedHelpers.findClassIfExists(OBF_415_LIVEDATA_HOLDER, cl) ?: return@runCatching
+                val f = XposedHelpers.findFieldIfExists(holderCls, "LIZIZ") ?: return@runCatching
+                if (!Modifier.isStatic(f.modifiers)) return@runCatching
+                val liveData = f.get(null) ?: return@runCatching
+                val obsMapField = findClassHierarchyField(liveData.javaClass, "mObservers") ?: return@runCatching
+                val obsMap = obsMapField.get(liveData) ?: return@runCatching
+                val startField = findClassHierarchyField(obsMap.javaClass, "mStart") ?: return@runCatching
+                var entry = startField.get(obsMap)
+                val deadKeys = ArrayList<Any>(8)
+                var steps = 0
+                while (entry != null && steps < 128) {
+                    steps++
+                    val eCls = entry.javaClass
+                    val value = findClassHierarchyField(eCls, "mValue")?.get(entry)
+                    val key = findClassHierarchyField(eCls, "mKey")?.get(entry)
+                    if (value != null && key != null && value.javaClass.name.contains("LifecycleBoundObserver")) {
+                        val owner = findClassHierarchyField(value.javaClass, "e")?.get(value)
+                            ?: findClassHierarchyField(value.javaClass, "mOwner")?.get(value)
+                        if (owner != null) {
+                            val stateName = runCatching {
+                                val lc = XposedHelpers.callMethod(owner, "getLifecycle") ?: return@runCatching null
+                                val st = XposedHelpers.callMethod(lc, "getCurrentState") ?: return@runCatching null
+                                st.toString()
+                            }.getOrNull()
+                            if (stateName == "DESTROYED") {
+                                deadKeys.add(key)
+                            }
+                        }
+                    }
+                    entry = findClassHierarchyField(eCls, "mNext")?.get(entry)
+                }
+                if (deadKeys.isNotEmpty()) {
+                    val removeM = liveData.javaClass.methods.firstOrNull {
+                        it.name == "removeObserver" && it.parameterTypes.size == 1
+                    } ?: return@runCatching
+                    var removed = 0
+                    deadKeys.forEach { k ->
+                        runCatching {
+                            removeM.invoke(liveData, k)
+                            removed++
+                        }
+                    }
+                    if (removed > 0) {
+                        HostRuntime.log(LogLevel.INFO, "LEAK", "原生死 LiveData 观察者清理", "移除=$removed (X.0aEN.LIZIZ)")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findClassHierarchyField(cls: Class<*>, fieldName: String): Field? {
+        var cur: Class<*>? = cls
+        var depth = 0
+        while (cur != null && depth < 6) {
+            val f = runCatching { cur.getDeclaredField(fieldName) }.getOrNull()
+            if (f != null) {
+                runCatching { f.isAccessible = true }
+                return f
+            }
+            cur = cur.superclass
+            depth++
+        }
+        return null
     }
 
     // ------------------------------------------------------------------
@@ -2347,7 +3095,7 @@ object MemoryGuardEngine {
             // 纯后台线程直发冷页回收，彻底绕过连续播视频时的主线程 IdleHandler 饥饿
             backgroundWorker.execute {
                 runCatching {
-                    ExtremeMemSlimmer.triggerExtremeShrink("前台假退后台冷页回收", deep = true)
+                    ExtremeMemSlimmer.triggerExtremeShrink("前台假退后台冷页回收", deep = true, includeHotRxp = false)
                 }.onFailure { err ->
                     HostRuntime.log(LogLevel.WARN, "LEAK", "前台假退后台冷页回收跳过", err.message ?: "")
                 }
@@ -2584,6 +3332,8 @@ object MemoryGuardEngine {
             if (isRealBackground && clearLifeServiceImCacheSafely(cl)) {
                 actions.add("LsImClear")
             }
+            cleanYuePluginDeadRefsSafely(aggressive = true)
+            cleanHostDeadLiveDataObserversSafely(cl)
             cleanStaticLeakIslands(
                 cl = cl,
                 destroyedActivity = null,
@@ -2813,7 +3563,7 @@ object MemoryGuardEngine {
             runCatching {
                 if (allowVdexMadvise) {
                     val tag = if (isRealBackground) "退后台联动深度收缩" else "前台假退后台冷页回收"
-                    ExtremeMemSlimmer.triggerExtremeShrink(tag, deep = true)
+                    ExtremeMemSlimmer.triggerExtremeShrink(tag, deep = true, includeHotRxp = isRealBackground)
                 } else {
                     val handled = runCatching {
                         ExtremeMemSlimmer.triggerPurgeAllocatorOnly("前台放水异步归还Native页")
