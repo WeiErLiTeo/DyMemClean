@@ -167,3 +167,9 @@ gradle :app:assembleRelease --build-cache --parallel --console=plain
 ## 免责声明
 
 本项目仅供学习交流与个人设备调试使用，不包含目标应用安装包或商业签名密钥。使用前请自行评估风险，并遵守相关法律法规及平台服务协议。
+
+---
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 协议发布。
