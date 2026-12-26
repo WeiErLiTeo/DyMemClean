@@ -13,6 +13,7 @@ object BridgeContract {
     const val METHOD_CLEAR_LOGS = "clear_logs"
     const val METHOD_UPDATE_STATUS = "update_status"
     const val METHOD_GET_STATUS = "get_status"
+    const val METHOD_ROOT_BG_TRIM = "root_bg_trim"
 
     const val KEY_CONFIG_JSON = "config_json"
     const val KEY_LOG_JSON = "log_json"

@@ -1,0 +1,58 @@
+[2026-12-26] v7.0.2 (versionCode 47) — 7 轮离线逆向审计与内存治理加固
+- Round 1（致命缺陷与前台回收治理）：修复 GenericLifecycleTeardown.kt 将 CountingMemoryCache 的 X.1LBg.LJ 字节上限误作条目数导致图片缓存归零的致命 bug（恢复 2MB/4MB 并锁定 LJIJJ() 反弹）；修正 XposedEntry.kt / PerfTurboEngine.kt 中 AppSelfCleanService 真实包名，拆分普通 Service（拦 onCreate 短路 stopSelf()）与真 JobService（保留 onBind、onStartJob 返 false），补齐 :bm/:push/:pushservice/:smp 组件；补齐 CommentListFragment.onShow() 恢复并在 onDismiss 穿透宿主 Activity.supportFragmentManager 清理 comment_page 与 KeyboardFragment；消除并发抢占 purgeInFlight 与双重 M_PURGE_ALL；native/dymemtrim.c 新增 vdex skip_only 负缓存、16KB 缓冲与 libjarvis-trace.so 拦截（避开无 catch 强依赖库）；PerfTurboEngine.kt 补齐 Sniper/MethodDiscover/Jarvis/PerfMonitorManager 等监控入口短路。
+- Round 2（汇编纠偏与动画/TOCTOU 防护）：基于 liblynx.so 反汇编回退无效的 LynxEnv.nativeCleanExternalCache()；移除下游 isOffscreenOrHidden 与 isViewActuallyVisibleOnScreen 中残留的 alpha <= 0.01f 误判；nativeRemapAnonDexToFile() 加固整段 mincore + hdr[5..6] 数字校验 + 单 fd fstat/pread(0x28) 逐字节 memcmp 校验，vdex_cache_save() 改轮转槽位淘汰；cleanStaticLeakIslands 新增 MessagesFragment3.E 与 SessionListPreUI2.E 兜底断链；纠偏 libavmdlv2.so 真实 config key 映射。
+- Round 3（缓存池不放大与多端收尾）：修复 LynxEnv QuickJS 池与 AVMDLDataLoader 磁盘缓存封顶将显式 0 反向放大的隐患，补拦截 setConfigureInternal 与隐藏别名 key 0x1d19(7449)/0x66(102)；补全 SessionListPreUI2.E 半初始化 NPE 后的 LJI(false) 与 DESTROYED 收尾；RipsSessionListAdapter.k0 预建上限封顶 <=4 并在退后台清空。
+- Round 4（官方 AB 开关与线程风暴收敛）：拔除会导致全局 tp-io 饿死的 io_pool_size_repo=2；纠正 keva_repo_preload_ab=1 配合 KevaDisablePreloadAB=1；将 signal_stack_madvise_opt 等 ab_repo_cold_boot 开关统一对齐单进程 mode=0；落地 ThreadPoolHelper/X.1jBe.LIZ 线程上限与超时收敛（tp-io <= 24）、search_video_pre_render_pool_size <= 2、RipsSessionListAdapter 多实例弱引用集合追踪与后台非听声态 BDX XPool 释放（hostApp==null 保守跳过）；移除无收益的 tryToClearCachesByUsedTime 调用。
+- Round 5（并发竞态回退与冷启护栏）：基于全 53 DEX 核验回退存在锁错对象竞态且多开线程的 FrescoReleaseReferenceAB；为 NitaConfigServiceImpl.LIZIZ() 补齐 LX/1Im1.LIZ 冷启护栏；为 comment_high_memory_reduce_use 增加 AtomicInteger(-1) 进程级首次锁存；收窄 X.1J6C.LIZ 异常捕获重抛 VirtualMachineError/ThreadDeath；实证启用零弱网副作用的 NetXCacheCleanEnableOpt=true；新增 FollowRedPointHelper 与 ProfileChangeDialogFragment.l 静态泄漏兜底。
+- Round 6（TOCTOU 回退、零全局 Hook 与 4.13 泄漏岛）：回退存在跨线程 LinkedHashMap TOCTOU 的 PreloadMessageRecycleExp；将 DStrategyPreloadVideoHelper 改为零全局开销的 onDestroy() 精准 Hook（移除全局 ABManager.getBooleanValue 拦截）；新增 PinchVMLeakFix（X.10oC.LJII）、AJMediaCodec 持久化池封顶 <=2、X.1Jji 热名单上限 64、X.1J8U.LIZIZ 核心线程超时回收，以及静态泄漏岛 4.13 X.1i3p.LIZLLL / X.1i3m.LIZJ（BulletContainerView 解包释放）。
+- Round 7（第二波 AB、AudioTrackPool 与 4.14–4.16 泄漏岛）：新增 AppLogCacheLimitOpt=64、ThinMemorySafeViewSkipDetach=1、精准跳过 BDXWebViewPreloadTask 预建；在退后台非听声态安全释放 AudioTrackPool 空闲实例（严保 DBgPlayService 退后台听声）；新增 Lifecycle.currentState == DESTROYED fail-closed 守卫与静态泄漏岛 4.14（X.1Wj7/X.1Wiy）、4.15（X.0VGP）、4.16（X.1EC9）；实证排除 ProcessThreadTrimOptAB、MainActivityRepoPreloadOptV3、AlogNativeCacheOptExperiment、CacheRepositoryOptExp 等反向/增负开关。
+- 变更边界：仅修改 hook/、native/、tools/、CI 与文档，零 UI/布局/动画/前端功能按钮改动；保留退后台听声音与 com.example.dyhelper / com.yuexin.panel 兼容。
+- 离线验证与产物：libdymemtrim.so（31,888 bytes，NEEDED 仅 libdl.so/libc.so，SHA256 82153e1f888367fb94f614323bd9c36e77c1d24c7642712e376e2377e4dd8bbf）；5 套离线单测全 PASS（test_budget PASS、test_native_so 5/5、test_process_governance 18/18、test_teardown 10/10、test_trim_guards 8/8）；无 R8 gradle assembleFastRelease --no-daemon BUILD SUCCESSFUL（APK 13,993,896 bytes，SHA256 1250855fb436381ce70faef5488d4cb7c0654e3f1832a5bd326e5a6340c991c8，内嵌 SO SHA256 一致）；尚未真机覆盖安装回归。
+- CI 与文档：同步更新 .github/workflows/build-release.yml（对齐 C + C++17 双源编译与 max-page-size=16384）、README.md 与 .gitignore。
+
+[2026-12-25] v7.0.2 (versionCode 47)
+- 基于 craft-anything 对抖音 41.5.0 原生库与 53 个 DEX 字节码实证审计与深度优化：
+  1. 阻断 libsysoptimizer.so 与 libjato.so 中 8 组反向增内存入口：JemallocExtend.hwui_purge_control（吞掉 HWUI mallopt purge）及全部 *extend_arena* 独立 arena 扩容；HeapGCOptimizerV2.optimize / optimize_gc_step（ShadowHook 劫持 ART Heap::SetIdealFootprint 推迟并发 GC）及 set_values / set_gc_step_diff_value / set_max_heap_usage_add_gcdiff / disable_native_alloc_gc / disable_request_trim；HeapGCOptimizer.heap_expand / optimize；NativeAllocatorOptimizer.do_set_extra_graphic_buffer / do_set_gui_extra_graphic_buffer / do_jemalloc_decay_opt；GCInfo.nativeSetStopForNativeAllocs / nativeSetTargetFootprint / nativeSetTargetUtilization；RenderThreadOpt.nativePinImagesOpt / nativeResourceCacheOpt；JitCompileMethodPriority.increaseCodeCache / adjustJitCodeCacheGcThreshold / keepJitCodeCacheMethod；并在 Java 层精准拦截 LightenBitmapMonitor.init（阻止加载 liblighten-bitmap-monitor.so 与 ShadowHook，同时避免 sInitialized 脏状态触发 UnsatisfiedLinkError）。
+  2. 原生 C/C++17 库（libdymemtrim.so v7.0.2）增强与崩溃防线加固：修复 libbytennllm-jni.so 名称拼写（连带避免加载 1.55MB libbytennllm.so），仅在 C 层拦截经 DT_NEEDED 与 DEX 异常表双重确认带安全兜底的叶子库（libbytennllm-jni.so、libbytenn_plugin_ocl.so、libbmf_hydra.so、libmali_gpu_perf_counter.so、libjarvis-experience-metric.so），明确放行无 try/catch 保护的 libjarvis-stacktrace.so / libjarvis-binder.so 防崩溃；修正 dyclean_mallopt_proxy 拦截负值（Scudo 禁用自动 decay）及 >1s 拉长并统一上限为 1s；启用经反汇编验证线程安全且空安全的 WCDBCorePurgeAllDatabase() 与 SkShaper::PurgeHarfBuzzCache()，新增前台零代码页踢出 JNI 入口 nativePurgeNativeCachesAndAllocator()；C++17 标冷保护列表补充后台音频库名。
+  3. 前台软预算与返回主页闭环优化：在 ForegroundBudget (1080/1150 MiB) 与 WeakReference 离屏清理基础上，实现预警挡与超线挡分级回收；消除前台预算超线通道双线程重复 Purge 竞态，并将 SQLiteDatabase.releaseMemory() 与 WCDB2/HarfBuzz/NativePurgeAll 严格串行在同一后台队列；修复旧 1800s 退避吞掉前台预算归还的问题并加入 5s 去重窗；升级本地释放缓存名为 dyclean_libdymemtrim_v702.so，清理残留浮夸日志文案。
+- 修改文件：native/dymemtrim.c, native/dymemtrim_cpp.cpp, app/src/main/jniLibs/arm64-v8a/libdymemtrim.so, app/src/main/java/com/dyclean/searchmid/hook/ExtremeMemSlimmer.kt, app/src/main/java/com/dyclean/searchmid/hook/MemoryGuardEngine.kt, app/src/main/java/com/dyclean/searchmid/hook/GenericLifecycleTeardown.kt, app/src/main/java/com/dyclean/searchmid/hook/ForegroundBudget.kt, app/src/main/java/com/dyclean/searchmid/hook/XposedEntry.kt, app/build.gradle.kts, tools/test_native_so.py, tools/test_trim_guards.py
+- 测试状态：ARM64 原生库重编译零警告、零多余依赖且真机 dlopen 实测通过；4 套离线与原生回归脚本全部通过；跳过 R8 的 assembleFastRelease 重新构建与 ZIP/内嵌 .so SHA-256/DEX 符号校验全部通过（尚未在真机覆盖安装，待用户确认后安装并进行 30 分钟前台 PSS 长测）。
+
+[2026-12-23] v7.0.1 (versionCode 46)
+- 修复 v7.0.0 C++17 原生库在抖音进程内 dlopen 加载失败的问题：移除 std::string_view 与函数内局部静态变量导致的 NDK libc++ 未定义符号依赖，改用零外部依赖自定义 StrView 并加上 -fno-threadsafe-statics 与 -Wl,--no-undefined 严格链接；手机端真机 dlopen 实测加载成功，全部 11 个 JNI 导出符号正常解析，恢复 C++17 标冷回收、NativePurgeAll 碎片归还与匿名 DEX 替身功能。
+- 更新本地库释放缓存文件名为 dyclean_libdymemtrim_v701.so 并自动清理旧版 v700 缓存。
+- 修改文件：native/dymemtrim_cpp.cpp, app/src/main/jniLibs/arm64-v8a/libdymemtrim.so, app/src/main/java/com/dyclean/searchmid/hook/ExtremeMemSlimmer.kt, app/build.gradle.kts
+- 测试状态：C + C++17 原生库零非 libc 依赖校验与真机 dlopen 实测通过，无 R8 安装包构建成功（BUILD SUCCESSFUL in 5m 23s），ZIP 与原生库哈希校验及真机覆盖安装（v7.0.1 / 46）全部通过。
+
+[2026-12-23] v7.0.0 (versionCode 45)
+- 新增现代 C++17 原生底层内存引擎（native/dymemtrim_cpp.cpp）：与原有 C 引擎混合编译链接进 libdymemtrim.so（32 KB，零 libc++_shared.so 外部依赖），实现零堆分配 /proc/self/smaps 高速扫描、dlsym 动态调用 Bionic mallopt(M_PURGE_ALL/M_PURGE) 归还碎片空闲页，并在退后台时对超阈值非热大块匿名内存执行无损 MADV_COLD 标冷回收。
+- 深度逆向抖音 41.5.0（53 个 DEX 字节码）定位并修复两大脱窗 View 漏清真凶：
+  1. 修复 X.118s.LJIIL 字段实际存放 List<View> 而非单个 View 导致此前一次未清的致命 bug；
+  2. 新增解包 X.118y 包装对象（读取 LJFF/LJ 核验脱窗态），补全 X.118s.LIZLLL 回收桶与全局静态注册表 X.118s.LJIILL（覆盖推荐/关注/搜索/个人主页所有视频流），并同步维护 LJ 哈希集与直播全局 ViewPools.b 清理。
+- 彻底替换离屏清理中的类名字符串匹配，改为基于真实继承关系的 Class.isInstance 判断（覆盖全部混淆派生 RecyclerView 与 BaseVerticalViewPager）。
+- 前台 20 秒清理器与退后台深度清理全部联动 C++17 引擎并输出真实内核 PSS/Dirty/标冷与裁剪计数日志。
+- 修改文件：native/dymemtrim_cpp.cpp, app/src/main/jniLibs/arm64-v8a/libdymemtrim.so, app/src/main/java/com/dyclean/searchmid/hook/ExtremeMemSlimmer.kt, app/src/main/java/com/dyclean/searchmid/hook/MemoryGuardEngine.kt, app/build.gradle.kts
+- 测试状态：C + C++17 混合原生库手机端编译与 11 个 JNI 导出符号校验通过，无 R8 安装包构建成功（BUILD SUCCESSFUL in 5m 53s），ZIP 校验与真机覆盖安装（v7.0.0 / 45）通过。
+
+[2026-12-23] v6.9.2 (versionCode 44)
+- 修复前台持续刷视频时 View 数量与 Java 内存不断上涨的问题：通过 3 分钟真机实测定位到屏幕可见视图仅 2,167 个，但脱窗残留视图高达 12,439 个，主要积压在 Nita 预加载池与首页 VerticalViewPager 离屏卡片缓存池中。
+- 新增每 20 秒执行一次的前台脱窗池清理器：在不碰正在播放画面的前提下，定期裁剪首页视频流已划走的脱窗卡片池与列表缓存池，并同步清理 Nita 预加载池，随后联动异步并发 GC 与 C 层空闲页归还。
+- 修复 Nita 清理方法一处反射调用漏传实例的 bug，并开启前台场景下的离屏视频卡片池裁剪（前台保留 1 个缓存卡片，退后台清空）。
+- 修改文件：app/src/main/java/com/dyclean/searchmid/hook/MemoryGuardEngine.kt, app/build.gradle.kts
+- 测试状态：无 R8 安装包构建成功（BUILD SUCCESSFUL in 4m 58s），ZIP 与 libdymemtrim.so 完整性校验通过，真机覆盖安装（v6.9.2 / 44）通过。
+
+[2026-12-23] v6.9.1 (versionCode 43)
+- 修复混淆子类漏检问题：将通用离屏视图清理对 RecyclerView 与 DraweeView 的识别从类名字符串匹配改为基于真实类继承关系的 isInstance 判断，覆盖抖音混淆后的派生控件。
+- 降低前台原生堆空闲内存积压：每次离屏清理完成后在后台线程异步触发 C 层空闲页归还，并升级本地释放库缓存文件名避免旧版残留。
+- 修改文件：app/src/main/java/com/dyclean/searchmid/hook/GenericLifecycleTeardown.kt, app/src/main/java/com/dyclean/searchmid/hook/ExtremeMemSlimmer.kt, app/build.gradle.kts
+- 测试状态：无 R8 安装包构建成功，ZIP 校验与真机覆盖安装（v6.9.1 / 43）通过。
+
+[2026-12-23] v6.9.0 (versionCode 42)
+- 原生 C 内存引擎重编译：去掉对当前机型 jemalloc 无效的 Scudo 调优项，不再锁死高频释放同步回收以免卡顿，改为优先使用 Android 14 全量空闲页归还接口，并把渲染热库加入防误踢白名单。
+- 全抖音不可见与离屏视图清理：新增聊天页/个人主页/商城等隐藏标签页切走清理、二级界面退到后台清理、主界面离屏子树（侧滑个人主页、离屏列表）定时巡检；修复评论区关闭后因视图仍挂载而漏清的问题；切回页面自动恢复图片显示不白屏，每帧分片控制在 2.5ms 内。
+- 协同修剪：节流清理文本池、离屏渲染字形缓存与异步并发 GC，压低原生内存和 Java 内存增长。
+- 前端文案去浮夸：替换首页、模块页、设置页与报告中全部中二词，改为朴素直白的正常中文。
+- 手机端无 R8 增量构建优化：保持禁用 R8 与资源压缩，优化 Gradle 低内存同进程编译配置。
+- 修改文件：native/dymemtrim.c, app/src/main/jniLibs/arm64-v8a/libdymemtrim.so, app/src/main/java/com/dyclean/searchmid/hook/GenericLifecycleTeardown.kt, app/src/main/java/com/dyclean/searchmid/hook/MemoryGuardEngine.kt, app/src/main/java/com/dyclean/searchmid/ui/screens/DashboardScreen.kt, app/src/main/java/com/dyclean/searchmid/ui/screens/ModulesScreen.kt, app/src/main/java/com/dyclean/searchmid/ui/screens/PreferencesScreen.kt, app/src/main/java/com/dyclean/searchmid/ui/MainViewModel.kt, app/src/main/res/values/strings.xml, gradle.properties, app/build.gradle.kts
+- 测试状态：C 库手机端重编译与符号校验通过，无 R8 安装包构建、ZIP 校验与真机覆盖安装（v6.9.0 / 42）全部通过。
+

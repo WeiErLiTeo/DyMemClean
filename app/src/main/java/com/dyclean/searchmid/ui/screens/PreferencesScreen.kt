@@ -472,7 +472,7 @@ fun PreferencesScreen(
                 }
             ) {
                 Text(
-                    text = "DySearchClean 三合一净化与内存护卫",
+                    text = "DySearchClean 抖音辅助模块",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )

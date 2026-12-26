@@ -16,3 +16,8 @@ captures/
 *.log
 .DS_Store
 Thumbs.db
+.sdd/
+.kotlin/
+__pycache__/
+*.pyc
+*.bak

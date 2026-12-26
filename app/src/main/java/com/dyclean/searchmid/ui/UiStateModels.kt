@@ -10,6 +10,7 @@ import com.dyclean.searchmid.model.LogLevel
 import com.dyclean.searchmid.model.ModuleConfig
 import com.dyclean.searchmid.model.RuntimeSnapshot
 import com.dyclean.searchmid.model.ThemePalette
+import com.dyclean.searchmid.root.RootTelemetrySnapshot
 
 /**
  * 传给 Composable 的全量不可变 UI 配置模型（v2.1.0 含防套娃内存护卫）。
@@ -48,6 +49,7 @@ data class UiConfig(
     val disableTelemetryMonitors: Boolean = true,
     val disablePitayaAndHeavyPreload: Boolean = true,
     val disableAdAndLuckyPreload: Boolean = true,
+    val rootAssistEnabled: Boolean = true,
     // 本体 Expressive 外观
     val themePalette: ThemePalette = ThemePalette.EMERALD,
     val darkThemeMode: DarkThemeMode = DarkThemeMode.SYSTEM,
@@ -96,6 +98,7 @@ data class UiConfig(
         disableTelemetryMonitors = disableTelemetryMonitors,
         disablePitayaAndHeavyPreload = disablePitayaAndHeavyPreload,
         disableAdAndLuckyPreload = disableAdAndLuckyPreload,
+        rootAssistEnabled = rootAssistEnabled,
         themePalette = themePalette,
         darkThemeMode = darkThemeMode,
         useDynamicColor = useDynamicColor,
@@ -134,6 +137,7 @@ data class UiConfig(
                 disableTelemetryMonitors = cfg.disableTelemetryMonitors,
                 disablePitayaAndHeavyPreload = cfg.disablePitayaAndHeavyPreload,
                 disableAdAndLuckyPreload = cfg.disableAdAndLuckyPreload,
+                rootAssistEnabled = cfg.rootAssistEnabled,
                 themePalette = cfg.themePalette,
                 darkThemeMode = cfg.darkThemeMode,
                 useDynamicColor = cfg.useDynamicColor,
@@ -223,7 +227,9 @@ data class MainUiState(
     val logs: UiLogList = UiLogList(),
     val logCounts: UiLogCounts = UiLogCounts(),
     val selectedLogFilter: LogLevel? = null,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val rootTelemetry: RootTelemetrySnapshot = RootTelemetrySnapshot(),
+    val isRootActionRunning: Boolean = false
 )
 
 internal fun RuntimeSnapshot.toUiSnapshot(timeText: String): UiSnapshot = UiSnapshot(

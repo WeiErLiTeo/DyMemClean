@@ -49,19 +49,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/jniLibs/arm64-v8a/libdymemtrim.so
-          key: ${{ runner.os }}-arm64-dymemtrim-${{ hashFiles('native/dymemtrim.c') }}
+          key: ${{ runner.os }}-arm64-dymemtrim-v702-${{ hashFiles('native/dymemtrim.c', 'native/dymemtrim_cpp.cpp') }}
 
-      - name: Compile ARM64 libdymemtrim.so (LSE -O3)
+      - name: Compile ARM64 libdymemtrim.so (C + C++17 LSE)
         if: steps.cache-native.outputs.cache-hit != 'true'
         run: |
           NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_SDK_ROOT}/ndk/$(ls "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n1)}}"
           CLANG="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          "$CLANG" -shared -fPIC -O3 -Wall -Wextra -Werror -march=armv8.1-a \
-            -fvisibility=hidden -Wl,-s \
+          CLANGXX="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          mkdir -p app/src/main/jniLibs/arm64-v8a build/native
+          "$CLANG" -O2 -fPIC -Wall -Wextra -Werror -march=armv8.1-a \
+            -fvisibility=hidden -c native/dymemtrim.c -o build/native/dymemtrim.o
+          "$CLANGXX" -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -march=armv8.1-a \
+            -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -c native/dymemtrim_cpp.cpp -o build/native/dymemtrim_cpp.o
+          "$CLANGXX" -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,-s \
             -o app/src/main/jniLibs/arm64-v8a/libdymemtrim.so \
-            native/dymemtrim.c -ldl
+            build/native/dymemtrim.o build/native/dymemtrim_cpp.o -ldl
           ls -lh app/src/main/jniLibs/arm64-v8a/libdymemtrim.so
+          "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d \
+            app/src/main/jniLibs/arm64-v8a/libdymemtrim.so | grep "NEEDED"
           "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only \
             app/src/main/jniLibs/arm64-v8a/libdymemtrim.so | grep "Java_"
 

@@ -69,6 +69,8 @@ data class ModuleConfig(
     val disableTelemetryMonitors: Boolean = true,
     val disablePitayaAndHeavyPreload: Boolean = true,
     val disableAdAndLuckyPreload: Boolean = true,
+    // Root 辅助协同（v6.8.0，仅在模块本体进程执行 su）
+    val rootAssistEnabled: Boolean = true,
     // 本体 App Expressive 外观字段
     val themePalette: ThemePalette = ThemePalette.EMERALD,
     val darkThemeMode: DarkThemeMode = DarkThemeMode.SYSTEM,
@@ -127,6 +129,7 @@ data class ModuleConfig(
             put("disableTelemetryMonitors", safe.disableTelemetryMonitors)
             put("disablePitayaAndHeavyPreload", safe.disablePitayaAndHeavyPreload)
             put("disableAdAndLuckyPreload", safe.disableAdAndLuckyPreload)
+            put("rootAssistEnabled", safe.rootAssistEnabled)
 
             put("themePalette", safe.themePalette.value)
             put("darkThemeMode", safe.darkThemeMode.value)
@@ -173,6 +176,7 @@ data class ModuleConfig(
                     disableTelemetryMonitors = obj.optBoolean("disableTelemetryMonitors", true),
                     disablePitayaAndHeavyPreload = obj.optBoolean("disablePitayaAndHeavyPreload", true),
                     disableAdAndLuckyPreload = obj.optBoolean("disableAdAndLuckyPreload", true),
+                    rootAssistEnabled = obj.optBoolean("rootAssistEnabled", true),
 
                     themePalette = ThemePalette.fromValue(obj.optString("themePalette", ThemePalette.EMERALD.value)),
                     darkThemeMode = DarkThemeMode.fromValue(obj.optString("darkThemeMode", DarkThemeMode.SYSTEM.value)),

@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import com.dyclean.searchmid.root.RootAssistEngine
 
 class BridgeContentProvider : ContentProvider() {
     companion object {
@@ -70,6 +71,19 @@ class BridgeContentProvider : ContentProvider() {
 
             BridgeContract.METHOD_GET_STATUS -> {
                 result.putString(BridgeContract.KEY_STATUS_JSON, ModuleRepository.loadStatus(ctx).toJson())
+            }
+
+            BridgeContract.METHOD_ROOT_BG_TRIM -> {
+                val appCtx = ctx.applicationContext ?: ctx
+                val reason = arg?.takeIf { it.isNotBlank() } ?: "退后台协同"
+                if (ModuleRepository.loadConfig(appCtx).rootAssistEnabled) {
+                    Thread({
+                        runCatching {
+                            RootAssistEngine.executeAssistTrim(appCtx, reason, bypassCooldown = false)
+                        }
+                    }, "DyClean-RootBgTrim").apply { isDaemon = true }.start()
+                    result.putBoolean("scheduled", true)
+                }
             }
         }
         return result

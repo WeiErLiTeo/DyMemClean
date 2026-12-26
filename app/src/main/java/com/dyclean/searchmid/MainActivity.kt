@@ -305,6 +305,8 @@ private fun DyCleanExpressiveApp(
                             AppSection.DASHBOARD -> DashboardScreen(
                                 config = uiState.config,
                                 snapshot = uiState.snapshot,
+                                rootTelemetry = uiState.rootTelemetry,
+                                isRootBusy = uiState.isRootActionRunning,
                                 isSyncing = uiState.isSyncing,
                                 onToggleMaster = { v ->
                                     viewModel.updateConfig { it.copy(masterEnabled = v) }
@@ -314,6 +316,32 @@ private fun DyCleanExpressiveApp(
                                 },
                                 onToggleLeakGuard = { v ->
                                     viewModel.updateConfig { it.copy(leakGuardEnabled = v) }
+                                },
+                                onToggleRootAssist = { v ->
+                                    viewModel.updateConfig { it.copy(rootAssistEnabled = v) }
+                                },
+                                onRootDeepTrim = {
+                                    viewModel.runRootDeepTrim { msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                                onRootFixBridge = {
+                                    viewModel.fixSystemBridgeWhitelist { ok ->
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "已放行系统后台桥接白名单" else "未获得 Root 授权，放行失败",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                onRootRestartDouyin = {
+                                    viewModel.restartDouyinViaRoot { ok ->
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "已安全重启抖音" else "未获得 Root 授权，重启失败",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 },
                                 onOpenModulesSearch = {
                                     modulesSubTab = ModulesSubTab.SEARCH_CLEAN

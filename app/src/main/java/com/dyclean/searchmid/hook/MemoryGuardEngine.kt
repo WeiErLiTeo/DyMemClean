@@ -1,5 +1,7 @@
 package com.dyclean.searchmid.hook
 
+import android.animation.Animator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Application
 import android.content.ComponentCallbacks2
@@ -8,6 +10,9 @@ import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Debug
 import android.os.Handler
@@ -27,8 +32,10 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.LinkedList
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
@@ -37,13 +44,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 抖音防套娃内存护卫引擎（LeakGuard v2.1.0）：
- * 1. 三层预热拦截：外层 Lego Task + 中层 Preload/JSC/Bullet/BootTrigger 服务 + 内层 initMiniApp 启动源白名单过滤
+ * 抖音内存与生命周期护卫引擎（LeakGuard v2.1.0）：
+ * 1. 预热拦截：外层 Lego Task + 中层 Preload/JSC/Bullet/BootTrigger 服务 + 内层 initMiniApp 启动源白名单过滤
  * 2. 搜索/详情套娃页栈自动裁剪（严格白名单保护核心与前台 Activity）
- * 3. 7 大静态 GC Root 泄漏孤岛主动断链（页面销毁 + 高压放水双触发）
- * 4. 官方 DPF 全通道内存放水大闸 + Scudo/jemalloc 物理页 Purge（防重入 + 冷却锁 + 主线程安全）
+ * 3. 静态 GC Root 泄漏孤岛主动断链（页面销毁 + 高压回收双触发）
+ * 4. 内存回收调度与 Scudo/jemalloc 物理页归还（防重入 + 冷却锁 + 主线程安全）
  */
 object MemoryGuardEngine {
     private const val DOUYIN_41_5_0_VER_CODE = 410501L
@@ -202,6 +210,8 @@ object MemoryGuardEngine {
     @Volatile private var findLoadedClassMethod: Method? = null
     private val findLoadedClassResolved = AtomicBoolean(false)
     private const val OBF_415_LIVEDATA_HOLDER = "X.0aEN"
+    private const val OBF_415_FRAME_METRICS_TRACKER = "X.1j22"
+    private const val DBG_PLAY_SERVICE_CLASS = "com.ss.android.ugc.aweme.o.oplayer.client.bg.service.DBgPlayService"
     private const val YUE_KEEP_DETACHED_CAP = 4
 
     private const val SEARCH_ACTIVITY_PREFIX = "com.ss.android.ugc.aweme.search.activity.Search"
@@ -211,18 +221,11 @@ object MemoryGuardEngine {
     private const val MANUAL_TRIM_COOLDOWN_MS = 3_000L
     private const val BG_TRIM_COOLDOWN_MS = 20_000L
     private const val PAGE_RETURN_TRIM_COOLDOWN_MS = 6_000L
-    private const val NATIVE_SENTINEL_INTERVAL_MS = 12_000L
-    private const val NATIVE_SOFT_THRESHOLD_MB = 180L
-    private const val NATIVE_HIGH_THRESHOLD_MB = 240L
-    private const val NATIVE_SOFT_COOLDOWN_MS = 25_000L
-    private const val NATIVE_HIGH_COOLDOWN_MS = 35_000L
-    private const val FG_PSEUDO_BG_FIRST_DELAY_MS = 18_000L
-    private const val FG_PSEUDO_BG_COOLDOWN_MS = 18_000L
-    private const val FG_PSEUDO_BG_RSS_THRESHOLD_MB = 980L
+
 
     private val installed = AtomicBoolean(false)
     private val isTrimming = AtomicBoolean(false)
-    private val idleTrimQueued = AtomicBoolean(false)
+    private val idleTrimTicket = AtomicReference<Any?>(null)
     private val hprofDumping = AtomicBoolean(false)
     private val hprofWatcherRunning = AtomicBoolean(false)
     private val lastWarnTrimAt = AtomicLong(0L)
@@ -230,12 +233,15 @@ object MemoryGuardEngine {
     private val lastManualTrimAt = AtomicLong(0L)
     private val lastBgTrimAt = AtomicLong(0L)
     private val lastPageReturnTrimAt = AtomicLong(0L)
-    private val lastNativeSoftTrimAt = AtomicLong(0L)
-    private val lastNativeHighTrimAt = AtomicLong(0L)
-    private val lastPseudoBgTrimAt = AtomicLong(0L)
+    private val lastFgFallbackTrimAt = AtomicLong(0L)
+    private val lastFgPreemptiveTrimAt = AtomicLong(0L)
+    private var foregroundEpoch = 0L
     private val lastGetterLogAt = AtomicLong(0L)
     private val startedActivityCount = AtomicInteger(0)
     private val consecutiveZeroFreedCount = AtomicInteger(0)
+    private val dbgPlayServiceActiveCount = AtomicInteger(0)
+    @Volatile
+    private var dbgPlayServiceRef: WeakReference<Any>? = null
 
     @Volatile
     private var pendingBgTrimRunnable: Runnable? = null
@@ -399,6 +405,9 @@ object MemoryGuardEngine {
         val nitaMmFieldF: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {
             nitaMmCls?.let { XposedHelpers.findFieldIfExists(it, "f") }
         }
+        val nitaMmFieldG: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            nitaMmCls?.let { XposedHelpers.findFieldIfExists(it, "g") }
+        }
         val nitaCls: Class<*>? by lazy(LazyThreadSafetyMode.PUBLICATION) {
             XposedHelpers.findClassIfExists(NITA_CLASS, cl)
         }
@@ -526,11 +535,15 @@ object MemoryGuardEngine {
             triggerManualTrim(app, cl)
         }
 
+        hookBackgroundAudioService(cl)
+
         hookMiniAppPreloads(cl)
         hookPageDestroyLeaks(cl)
+        GenericLifecycleTeardown.install(app, cl)
         installYueClassLoaderFinder()
         registerLifecycleTracker(app, cl)
         startNativeAndIdleSentinel(app, cl)
+
         syncHprofDumpWatcherState(app)
         HostRuntime.addListener { syncHprofDumpWatcherState(app) }
         refreshTelemetryOnly()
@@ -538,8 +551,8 @@ object MemoryGuardEngine {
         HostRuntime.log(
             LogLevel.INFO,
             "LEAK",
-            "防套娃内存护卫（LeakGuard v5.2.0）已就绪",
-            "已启用返回主页专项清场、Yue死对象止血、前台假退后台瘦身(1.5GB封顶护栏)、全Panel碎树、Lazy穿透3层断链与Nita/LsIm清池"
+            "内存治理模块（LeakGuard v7.0.2）已就绪",
+            "已启用全页面帧预算分片清理、前台PSS预算监控、ART 0.72堆利用率调优与退后台深度回收"
         )
     }
 
@@ -842,7 +855,7 @@ object MemoryGuardEngine {
             }
         }
 
-        // 前移僵尸碎树至 UltraDetailFeedFragment & DetailFragment.onDestroyView，抢在视图树摘离前解绑并断开销毁态强引用
+        // 提前在 UltraDetailFeedFragment & DetailFragment.onDestroyView 解绑并断开销毁态强引用
         listOf(ULTRA_DETAIL_FEED_FRAGMENT, DETAIL_FRAGMENT).forEach { fragClsName ->
             runCatching {
                 val fragCls = XposedHelpers.findClassIfExists(fragClsName, cl) ?: return@runCatching
@@ -951,7 +964,7 @@ object MemoryGuardEngine {
             }
         }
 
-        // 通用二级页 Fragment.onDestroyView 碎树断链（覆盖搜索、个人主页、图文流、合集、评论等全部非 Detail 专属 Fragment）
+        // 通用二级页 Fragment.onDestroyView 视图解绑与断链（覆盖搜索、个人主页、图文流、合集、评论等非 Detail 专属 Fragment）
         runCatching {
             val baseFragCls = XposedHelpers.findClassIfExists("androidx.fragment.app.Fragment", cl) ?: return@runCatching
             XposedHelpers.findAndHookMethod(baseFragCls, "onDestroyView", object : XC_MethodHook() {
@@ -964,14 +977,20 @@ object MemoryGuardEngine {
                     val act = runCatching {
                         findCachedMethod(getActivityMethodCache, frag.javaClass, "getActivity", 0)?.invoke(frag) as? Activity
                     }.getOrNull() ?: return
-                    if (!act.isFinishing && !act.isDestroyed) return
-                    if (!isStripEligibleOnDestroy(act)) return
+                    val isInnerMainLeakFrag = isMainHostActivity(act) && isInnerLeakProneFragment(fcn)
+                    if (!isInnerMainLeakFrag) {
+                        if (!act.isFinishing && !act.isDestroyed) return
+                        if (!isStripEligibleOnDestroy(act)) return
+                    }
                     param.setObjectExtra("dyclean_gfrag_act", WeakReference(act))
+                    param.setObjectExtra("dyclean_gfrag_inner", java.lang.Boolean.valueOf(isInnerMainLeakFrag))
                     val rootView = runCatching {
                         findCachedMethod(getViewMethodCache, frag.javaClass, "getView", 0)?.invoke(frag) as? View
                     }.getOrNull() ?: return
                     param.setObjectExtra("dyclean_gfrag_root", WeakReference(rootView))
-                    stripViewTreeRecursive(rootView, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                    if (!isInnerMainLeakFrag) {
+                        stripViewTreeRecursive(rootView, depth = 0, strippedCounter = intArrayOf(0), removeChildren = false)
+                    }
                 }
 
                 @Suppress("UNCHECKED_CAST")
@@ -980,12 +999,23 @@ object MemoryGuardEngine {
                     if (!cfg.leakGuardEnabled || !cfg.stripDestroyedViews) return
                     val frag = param.thisObject ?: return
                     val actRef = param.getObjectExtra("dyclean_gfrag_act") as? WeakReference<Activity> ?: return
+                    val isInnerMainLeakFrag = (param.getObjectExtra("dyclean_gfrag_inner") as? Boolean) == true
                     val rootRef = param.getObjectExtra("dyclean_gfrag_root") as? WeakReference<View>
                     val fragRef = WeakReference(frag)
                     val fragSimple = frag.javaClass.simpleName
                     mainHandler.postDelayed({
                         runCatching {
                             val a = actRef.get() ?: return@runCatching
+                            if (isInnerMainLeakFrag) {
+                                val rv = rootRef?.get() ?: return@runCatching
+                                if (rv.isAttachedToWindow || rv.parent != null) return@runCatching
+                                val cnt = intArrayOf(0)
+                                stripViewTreeRecursive(rv, depth = 0, strippedCounter = cnt, removeChildren = true)
+                                if (cnt[0] > 0) {
+                                    HostRuntime.recordViewsStripped("inner:$fragSimple", cnt[0])
+                                }
+                                return@runCatching
+                            }
                             if (!a.isDestroyed || a === foregroundActivityRef?.get()) return@runCatching
                             if (!isStripEligibleOnDestroy(a)) return@runCatching
                             val f = fragRef.get()
@@ -1008,6 +1038,501 @@ object MemoryGuardEngine {
                 }
             })
         }
+
+        // 41.5.0 评论主容器 CommentListPageDialogFragment：DEX 实锤其仅覆写 onDestroyView() 未覆写 onDismiss()，
+        // 故双路挂载 CommentListPageDialogFragment.onDestroyView + DialogFragment.onDismiss（按类名过滤 + 1s 去重）
+        val lastCommentDlgCleanAt = AtomicLong(0L)
+        fun scheduleCommentDialogPoolCleanup(dlgFrag: Any, trigger: String) {
+            val cfg = HostRuntime.config
+            if (!cfg.leakGuardEnabled) return
+            val now = System.currentTimeMillis()
+            val prev = lastCommentDlgCleanAt.get()
+            if (now - prev < 1_000L || !lastCommentDlgCleanAt.compareAndSet(prev, now)) return
+            val dlgRef = WeakReference(dlgFrag)
+            mainHandler.postDelayed({
+                runCatching {
+                    val df = dlgRef.get() ?: return@runCatching
+                    val dlg = runCatching { XposedHelpers.callMethod(df, "getDialog") as? android.app.Dialog }.getOrNull()
+                    val isShowing = dlg?.isShowing == true
+                    val isVisible = (runCatching { XposedHelpers.callMethod(df, "isVisible") as? Boolean }.getOrNull()) == true
+                    if (isShowing || isVisible) return@runCatching
+
+                    val visited = intArrayOf(0)
+                    val pruned = intArrayOf(0)
+                    dlg?.window?.decorView?.let { decor ->
+                        clearRecyclerViewPoolsRecursive(decor, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                    }
+                    val fragView = runCatching { XposedHelpers.callMethod(df, "getView") as? View }.getOrNull()
+                    if (fragView != null) {
+                        clearRecyclerViewPoolsRecursive(fragView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                    }
+                    // 穿透字段 d (CommentListPageFragment) 的视图树清池
+                    val innerFrag = runCatching { XposedHelpers.getObjectField(df, "d") }.getOrNull()
+                    val innerView = innerFrag?.let {
+                        runCatching { XposedHelpers.callMethod(it, "getView") as? View }.getOrNull()
+                    }
+                    if (innerView != null) {
+                        clearRecyclerViewPoolsRecursive(innerView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                    }
+                    // v6.7.0：前台关闭评论弹窗不再触发 NativePurgeAll 全堆锁扫描，避免前台空转与卡顿
+                    HostRuntime.log(
+                        LogLevel.HIT,
+                        "LEAK",
+                        "评论弹窗关闭即时清池",
+                        "CommentListPageDialogFragment($trigger) | poolVisited=${visited[0]}"
+                    )
+                }
+            }, 450L)
+        }
+        runCatching {
+            val commentDlgCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.comment.ui.CommentListPageDialogFragment",
+                cl
+            ) ?: return@runCatching
+            XposedHelpers.findAndHookMethod(
+                commentDlgCls,
+                "onDestroyView",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val dlgFrag = param.thisObject ?: return
+                        scheduleCommentDialogPoolCleanup(dlgFrag, "onDestroyView")
+                    }
+                }
+            )
+        }
+        runCatching {
+            val baseDlgFragCls = XposedHelpers.findClassIfExists(
+                "androidx.fragment.app.DialogFragment",
+                cl
+            ) ?: return@runCatching
+            XposedHelpers.findAndHookMethod(
+                baseDlgFragCls,
+                "onDismiss",
+                android.content.DialogInterface::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val dlgFrag = param.thisObject ?: return
+                        if (!dlgFrag.javaClass.name.endsWith(".CommentListPageDialogFragment")) return
+                        scheduleCommentDialogPoolCleanup(dlgFrag, "onDismiss")
+                    }
+                }
+            )
+        }
+
+        // 41.5.0 HPROF 实测高频残留：CommentListFragment + CommentListPageFragment + CommentFeedFragment
+        // 面板关闭/隐藏/销毁时即时清空 CommentRecyclerView(字段 t) 缓存池 + 穿透 childFragmentManager 清理子碎片 + 联动清理 Fresco
+        val lastCommentFragCleanAt = AtomicLong(0L)
+        val lastCommentFrescoClearAt = AtomicLong(0L)
+        fun isViewActuallyVisibleOnScreen(v: View?): Boolean {
+            if (v == null || !v.isAttachedToWindow || !v.isShown) return false
+            if (v.windowVisibility != View.VISIBLE || v.visibility != View.VISIBLE) return false
+            if (v.width <= 0 || v.height <= 0) return false
+            val dm = v.resources?.displayMetrics
+            val sw = dm?.widthPixels ?: 1080
+            val sh = dm?.heightPixels ?: 2400
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            if (loc[0] + v.width <= 0 || loc[1] + v.height <= 0 || loc[0] >= sw || loc[1] >= sh) return false
+            val rect = android.graphics.Rect()
+            return v.getGlobalVisibleRect(rect) && !rect.isEmpty
+        }
+        fun scheduleCommentFragmentCleanup(frag: Any, trigger: String, isDestroy: Boolean) {
+            val cfg = HostRuntime.config
+            if (!cfg.leakGuardEnabled) return
+            val fragRef = WeakReference(frag)
+            val fragSimple = frag.javaClass.simpleName
+            mainHandler.postDelayed({
+                runCatching {
+                    val f = fragRef.get() ?: return@runCatching
+                    val isResumed = (runCatching { XposedHelpers.callMethod(f, "isResumed") as? Boolean }.getOrNull()) == true
+                    val isHidden = (runCatching { XposedHelpers.callMethod(f, "isHidden") as? Boolean }.getOrNull()) == true
+                    val fragView = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull()
+                    if (!isDestroy && isResumed && !isHidden && isViewActuallyVisibleOnScreen(fragView)) return@runCatching
+
+                    val visited = intArrayOf(0)
+                    val pruned = intArrayOf(0)
+                    val stripped = intArrayOf(0)
+                    var childFragsCleaned = 0
+
+                    // 1. 直击字段 t (CommentRecyclerView)：先挤出 mCachedViews 再清池，销毁且离屏态同步解绑 Adapter 断开 ViewHolder 强链
+                    val rv = runCatching { XposedHelpers.getObjectField(f, "t") as? View }.getOrNull()
+                    if (rv != null) {
+                        if (GenericLifecycleTeardown.clearRecyclerViewCacheAndPoolSafely(rv)) {
+                            stripped[0]++
+                        }
+                        clearRecyclerViewPoolsRecursive(rv, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                        if (isDestroy || !rv.isAttachedToWindow) {
+                            stripViewTreeRecursive(rv, depth = 0, strippedCounter = stripped, removeChildren = true)
+                        } else {
+                            GenericLifecycleTeardown.enqueueOffscreenSubtree(rv, "CommentRV:" + fragSimple, "评论区")
+                        }
+                    }
+
+                    // 2. 清理字段 s (ViewGroup) 与 Fragment 根视图树
+                    val container = runCatching { XposedHelpers.getObjectField(f, "s") as? View }.getOrNull()
+                    if (container != null && container !== rv) {
+                        clearRecyclerViewPoolsRecursive(container, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                        if (isDestroy || !container.isAttachedToWindow) {
+                            stripViewTreeRecursive(container, depth = 0, strippedCounter = stripped, removeChildren = true)
+                        } else {
+                            GenericLifecycleTeardown.enqueueOffscreenSubtree(container, "CommentBox:" + fragSimple, "评论区")
+                        }
+                    }
+                    if (fragView != null && fragView !== rv && fragView !== container) {
+                        clearRecyclerViewPoolsRecursive(fragView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                        if (isDestroy || !fragView.isAttachedToWindow) {
+                            stripViewTreeRecursive(fragView, depth = 0, strippedCounter = stripped, removeChildren = true)
+                        } else {
+                            GenericLifecycleTeardown.enqueueOffscreenSubtree(fragView, "CommentRoot:" + fragSimple, "评论区")
+                        }
+                    }
+
+                    // 2.5 穿透 childFragmentManager，提前清理嵌套的 CommentListPageFragment / KeyboardFragment / AIAnalysisWrapperFragmentV2
+                    runCatching {
+                        val childFm = XposedHelpers.callMethod(f, "getChildFragmentManager") ?: return@runCatching
+                        val childList = XposedHelpers.callMethod(childFm, "getFragments") as? List<*> ?: return@runCatching
+                        for (cf in childList) {
+                            if (cf == null) continue
+                            val cfn = cf.javaClass.name
+                            if (!isInnerLeakProneFragment(cfn)) continue
+                            val cfView = runCatching { XposedHelpers.callMethod(cf, "getView") as? View }.getOrNull() ?: continue
+                            if (cfView === fragView || cfView === rv || cfView === container) continue
+                            if (!isDestroy && isViewActuallyVisibleOnScreen(cfView)) continue
+                            childFragsCleaned++
+                            clearRecyclerViewPoolsRecursive(cfView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                            if (isDestroy || !cfView.isAttachedToWindow) {
+                                stripViewTreeRecursive(cfView, depth = 0, strippedCounter = stripped, removeChildren = true)
+                            } else {
+                                GenericLifecycleTeardown.enqueueOffscreenSubtree(cfView, "CommentChild:${cf.javaClass.simpleName}", "评论区")
+                            }
+                        }
+                    }
+
+                    // 2.6 字节码实证 comment_page 挂在宿主 Activity.supportFragmentManager 下而非 childFragmentManager；
+                    // 仅在 onDismiss 非销毁态且未在展示时顺带清理 CommentListPageFragment 及其子碎片 KeyboardFragment 的池（不强删碎片避免闪烁）
+                    if (!isDestroy && trigger == "onDismiss") {
+                        runCatching {
+                            val hostAct = XposedHelpers.callMethod(f, "getActivity") as? Activity ?: return@runCatching
+                            if (hostAct.isFinishing || hostAct.isDestroyed) return@runCatching
+                            val helperCls = XposedHelpers.findClassIfExists(OBF_415_COMMENT_PAGE_HELPER, cl)
+                            val pageShowing = if (helperCls != null && isDouyin41501()) {
+                                (runCatching {
+                                    XposedHelpers.callStaticMethod(helperCls, "LJFF", hostAct) as? Boolean
+                                }.getOrNull()) == true
+                            } else false
+                            if (pageShowing) return@runCatching
+                            val rootFm = XposedHelpers.callMethod(hostAct, "getSupportFragmentManager") ?: return@runCatching
+                            val pageFrag = XposedHelpers.callMethod(rootFm, "findFragmentByTag", "comment_page") ?: return@runCatching
+                            val pageView = runCatching { XposedHelpers.callMethod(pageFrag, "getView") as? View }.getOrNull()
+                            if (pageView != null && !isViewActuallyVisibleOnScreen(pageView)) {
+                                childFragsCleaned++
+                                clearRecyclerViewPoolsRecursive(pageView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                                GenericLifecycleTeardown.enqueueOffscreenSubtree(pageView, "CommentPage:comment_page", "评论区")
+                                val pageChildFm = runCatching { XposedHelpers.callMethod(pageFrag, "getChildFragmentManager") }.getOrNull()
+                                val subList = pageChildFm?.let {
+                                    runCatching { XposedHelpers.callMethod(it, "getFragments") as? List<*> }.getOrNull()
+                                }
+                                if (subList != null) {
+                                    for (sf in subList) {
+                                        if (sf == null || !isInnerLeakProneFragment(sf.javaClass.name)) continue
+                                        val sfView = runCatching { XposedHelpers.callMethod(sf, "getView") as? View }.getOrNull() ?: continue
+                                        if (sfView === pageView || isViewActuallyVisibleOnScreen(sfView)) continue
+                                        childFragsCleaned++
+                                        clearRecyclerViewPoolsRecursive(sfView, 0, visited, isBackground = true, prunedFeedViews = pruned)
+                                        GenericLifecycleTeardown.enqueueOffscreenSubtree(sfView, "CommentSub:${sf.javaClass.simpleName}", "评论区")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    GenericLifecycleTeardown.enqueueOffscreenMainActivityScan(reason = "评论关闭顺带清理")
+
+                    if (stripped[0] > 0) {
+                        HostRuntime.recordViewsStripped("comment:$fragSimple", stripped[0])
+                    }
+
+                    // 3. 节流联动清理 Fresco 内存缓存与图片/动图/Emoji 池
+                    val now = System.currentTimeMillis()
+                    var frescoCleared = false
+                    val prevFresco = lastCommentFrescoClearAt.get()
+                    if ((visited[0] > 0 || stripped[0] > 0 || childFragsCleaned > 0) &&
+                        now - prevFresco >= 5_000L &&
+                        lastCommentFrescoClearAt.compareAndSet(prevFresco, now)
+                    ) {
+                        frescoCleared = runCatching {
+                            val cache = getTrimTargetCache(cl)
+                            val inited = (cache.frescoHasBeenInitialized?.invoke(null) as? Boolean) == true
+                            if (inited) {
+                                val pipeline = cache.frescoGetImagePipeline?.invoke(null)
+                                if (pipeline != null) {
+                                    findCachedMethod(pipelineClearBitmapCache, pipeline.javaClass, "clearMemoryCaches", 0)?.invoke(pipeline)
+                                    true
+                                } else false
+                            } else false
+                        }.getOrDefault(false)
+                        GenericLifecycleTeardown.trimFrescoAndImagePoolsForeground(cl, critical = false)
+                    }
+
+                    val prevLog = lastCommentFragCleanAt.get()
+                    if ((visited[0] > 0 || stripped[0] > 0 || childFragsCleaned > 0) &&
+                        now - prevLog >= 1_200L &&
+                        lastCommentFragCleanAt.compareAndSet(prevLog, now)
+                    ) {
+                        HostRuntime.log(
+                            LogLevel.HIT,
+                            "LEAK",
+                            "评论区关闭即时清理",
+                            "$fragSimple($trigger) | poolVisited=${visited[0]} | stripped=${stripped[0]} | childFrags=$childFragsCleaned | fresco=$frescoCleared"
+                        )
+                    }
+                }
+            }, 450L)
+        }
+
+        // Hook CommentListFragment: onDismiss / onHiddenChanged / onResume / onDestroyView
+        runCatching {
+            val commentListCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.comment.ui.CommentListFragment",
+                cl
+            ) ?: return@runCatching
+            XposedBridge.hookAllMethods(commentListCls, "onDismiss", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val f = param.thisObject ?: return
+                    scheduleCommentFragmentCleanup(f, "onDismiss", isDestroy = false)
+                }
+            })
+            XposedBridge.hookAllMethods(commentListCls, "onHiddenChanged", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val hidden = param.args?.firstOrNull() as? Boolean ?: return
+                    val f = param.thisObject ?: return
+                    if (!hidden) {
+                        val v = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull()
+                        if (v != null) GenericLifecycleTeardown.restoreSoftDetachedSubtree(v)
+                        return
+                    }
+                    scheduleCommentFragmentCleanup(f, "onHidden", isDestroy = false)
+                }
+            })
+            XposedBridge.hookAllMethods(commentListCls, "onShow", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val f = param.thisObject ?: return
+                    val v = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull() ?: return
+                    GenericLifecycleTeardown.restoreSoftDetachedSubtree(v)
+                }
+            })
+            XposedBridge.hookAllMethods(commentListCls, "onResume", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val f = param.thisObject ?: return
+                    val v = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull() ?: return
+                    GenericLifecycleTeardown.restoreSoftDetachedSubtree(v)
+                }
+            })
+            XposedBridge.hookAllMethods(commentListCls, "onDestroyView", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val f = param.thisObject ?: return
+                    scheduleCommentFragmentCleanup(f, "onDestroyView", isDestroy = true)
+                }
+            })
+        }
+
+        // Hook CommentListPageFragment & CommentFeedFragment: onResume(恢复可逆挂起) / onDestroyView
+        listOf(
+            "com.ss.android.ugc.aweme.comment.ui.CommentListPageFragment",
+            "com.ss.android.ugc.aweme.commentfeed.CommentFeedFragment"
+        ).forEach { clsName ->
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                XposedBridge.hookAllMethods(cls, "onResume", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val f = param.thisObject ?: return
+                        val v = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull() ?: return
+                        GenericLifecycleTeardown.restoreSoftDetachedSubtree(v)
+                    }
+                })
+                XposedBridge.hookAllMethods(cls, "onDestroyView", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val f = param.thisObject ?: return
+                        scheduleCommentFragmentCleanup(f, "onDestroyView", isDestroy = true)
+                    }
+                })
+            }
+        }
+
+        // Round 3 字节码实证：KeyboardFragment.onDestroyView() 未取消 g/h/i 动画器；
+        // CommentKeyboardFragmentPanel.onDestroy() 未取消 bgSDAnim 且未断开离屏 containerView / mOutWrapper。
+        runCatching {
+            val kbFragCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.keyboard.KeyboardFragment",
+                cl
+            ) ?: return@runCatching
+            XposedBridge.hookAllMethods(kbFragCls, "onDestroyView", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val inst = param.thisObject ?: return
+                    cancelAndClearAnimatorFieldSafely(inst, "g")
+                    cancelAndClearAnimatorFieldSafely(inst, "h")
+                    cancelAndClearAnimatorFieldSafely(inst, "i")
+                }
+            })
+        }
+
+        runCatching {
+            val kbPanelCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.comment.keyboard.ref.CommentKeyboardFragmentPanel",
+                cl
+            ) ?: return@runCatching
+            XposedBridge.hookAllMethods(kbPanelCls, "onDestroy", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val inst = param.thisObject ?: return
+                    cancelAndClearAnimatorFieldSafely(inst, "bgSDAnim")
+                    clearDetachedViewFieldSafely(inst, "containerView")
+                    clearDetachedViewFieldSafely(inst, "mOutWrapper")
+                }
+            })
+        }
+
+        // Round 3 复核新增：RipsSessionListAdapter.LJLJLLL(int) 批量预创建持 LifecycleOwner 的 ViewHolder 进 k0: ArrayDeque，
+        // LLD() 在 k0 空时自动按需 inflate（100% 可逆、零网络请求）。温和封顶预建数至 <= 4 并记录弱引用供后台清理。
+        runCatching {
+            val rsaCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter",
+                cl
+            ) ?: return@runCatching
+            XposedHelpers.findMethodExactIfExists(
+                rsaCls,
+                "LJLJLLL",
+                java.lang.Integer.TYPE
+            )?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject ?: return
+                        ripsSessionAdapters.add(inst)
+                        val count = param.args?.firstOrNull() as? Int ?: return
+                        if (count > MAX_RIPS_PREBUILT_HOLDERS) {
+                            param.args[0] = MAX_RIPS_PREBUILT_HOLDERS
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    private val ripsSessionAdapters: MutableSet<Any> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Any, Boolean>()))
+    private const val MAX_RIPS_PREBUILT_HOLDERS = 4
+
+    private fun clearRipsPrebuiltHoldersSafely() {
+        val snapshot = synchronized(ripsSessionAdapters) {
+            ArrayList(ripsSessionAdapters)
+        }
+        if (snapshot.isEmpty()) return
+        runOnMainThread {
+            snapshot.forEach { inst ->
+                runCatching {
+                    val field = XposedHelpers.findFieldIfExists(inst.javaClass, "k0") ?: return@runCatching
+                    field.isAccessible = true
+                    val deque = field.get(inst) ?: return@runCatching
+                    XposedHelpers.callMethod(deque, "clear")
+                }
+                // Round 4 字节码实证：X (TransmitHandler) 在 LJZI 中用于投递 LX/1TEN（首帧打点 first_frame_track，不受 Z 门控）
+                // 与 LX/1TEb（触发 onFirstFrameComplete() 并将 Z 置为 false，受 Z 门控）。
+                // 仅在 Z == false（首帧完成回调已执行）且字段可读取时清理残留队列，避免中断 onFirstFrameComplete；
+                // 若 Z 字段缺失则保守按 pendingFirstFrame=true 跳过。
+                runCatching {
+                    val pendingFirstFrame = XposedHelpers.findFieldIfExists(inst.javaClass, "Z")?.let { zf ->
+                        zf.isAccessible = true
+                        (zf.get(inst) as? Boolean) == true
+                    } ?: true
+                    if (!pendingFirstFrame) {
+                        val handlerField = XposedHelpers.findFieldIfExists(inst.javaClass, "X") ?: return@runCatching
+                        handlerField.isAccessible = true
+                        val handler = handlerField.get(inst) as? Handler ?: return@runCatching
+                        handler.removeCallbacksAndMessages(null)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Round 4 字节码实证（StandardServiceManager.LIZ + LX/0Ulh + SearchResultActivity.onDestroy + X.1Raq.LIZ + X.1Rav/X.1Rai）：
+     * StandardServiceManager.LIZ 结构为 ConcurrentHashMap<String(bid), ConcurrentHashMap<Class<?>, Object>>，
+     * 外层 key 是 bid（如 "default_bid"），内层 key 才是 X.1SPr Class。
+     * BDX XPool 的 LruCache(3) 在 entryRemoved(true) 时调用 BulletCardView.release()，
+     * 必须在主线程且仅在退后台非听声态触发释放；使用 getFindLoadedClassMethod() 零 <clinit> 副作用。
+     */
+    private fun clearBdxXPoolCachesSafely(cl: ClassLoader) {
+        val hostApp = HostRuntime.appContext as? Application ?: return
+        if (isBackgroundAudioActive(hostApp)) return
+        val flc = getFindLoadedClassMethod() ?: return
+        val ssmCls = runCatching {
+            flc.invoke(cl, "com.bytedance.ies.bullet.service.base.standard.StandardServiceManager") as? Class<*>
+        }.getOrNull() ?: return
+        val sprCls = runCatching { flc.invoke(cl, "X.1SPr") as? Class<*> }.getOrNull() ?: return
+        runOnMainThread {
+            if (isBackgroundAudioActive(hostApp)) return@runOnMainThread
+            runCatching {
+                val mapField = XposedHelpers.findFieldIfExists(ssmCls, "LIZ") ?: return@runCatching
+                mapField.isAccessible = true
+                val outerMap = mapField.get(null) as? Map<*, *> ?: return@runCatching
+                val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                outerMap.values.forEach { bidEntry ->
+                    val innerMap = bidEntry as? Map<*, *> ?: return@forEach
+                    val svc = innerMap[sprCls] ?: return@forEach
+                    if (svc.javaClass.name != "X.1Raq") return@forEach
+                    if (!visited.add(svc)) return@forEach
+                    runCatching { XposedHelpers.callMethod(svc, "LIZ") }
+                }
+            }
+        }
+    }
+
+    private fun cancelAndClearAnimatorFieldSafely(target: Any, fieldName: String) {
+        val action = Runnable {
+            runCatching {
+                val field = XposedHelpers.findFieldIfExists(target.javaClass, fieldName) ?: return@runCatching
+                if (Modifier.isStatic(field.modifiers)) return@runCatching
+                field.isAccessible = true
+                val anim = field.get(target) as? Animator ?: return@runCatching
+                anim.removeAllListeners()
+                if (anim is ValueAnimator) {
+                    anim.removeAllUpdateListeners()
+                }
+                anim.cancel()
+                field.set(target, null)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            runOnMainThread { action.run() }
+        }
+    }
+
+    private fun clearDetachedViewFieldSafely(target: Any, fieldName: String) {
+        runCatching {
+            val field = XposedHelpers.findFieldIfExists(target.javaClass, fieldName) ?: return@runCatching
+            if (Modifier.isStatic(field.modifiers) || !View::class.java.isAssignableFrom(field.type)) return@runCatching
+            field.isAccessible = true
+            val v = field.get(target) as? View ?: return@runCatching
+            if (!v.isAttachedToWindow) {
+                field.set(target, null)
+            }
+        }
+    }
+
+    private fun isInnerLeakProneFragment(fcn: String): Boolean {
+        return fcn.endsWith(".CommentListPageFragment") ||
+            fcn.endsWith(".CommentListFragment") ||
+            fcn.endsWith(".CommentListPageDialogFragment") ||
+            fcn.endsWith(".CommentFeedFragment") ||
+            fcn.endsWith(".CommentFeedDialogFragment") ||
+            fcn.endsWith(".AIAnalysisWrapperFragmentV2") ||
+            fcn.endsWith(".KeyboardFragment") ||
+            fcn.endsWith(".CommentInputFragment") ||
+            fcn.endsWith(".FeedItemFragment") ||
+            fcn.endsWith(".PostProfileCommonTabFragment") ||
+            fcn.contains(".HorizonFragment")
     }
 
     /**
@@ -1274,6 +1799,46 @@ object MemoryGuardEngine {
      * 仅在开启详细调试日志（verboseLogEnabled）时启用按需 HPROF 信号轮询；
      * 平时关闭则彻底退出线程，避免每 3s 唤醒破坏 CPU 深睡。
      */
+    private fun checkAndTriggerHprofDumpOnce(app: Application) {
+        val triggerFile = File(app.cacheDir, ".dyclean_dump_hprof")
+        if (!triggerFile.exists()) return
+        runCatching { triggerFile.delete() }
+        if (!hprofDumping.compareAndSet(false, true)) return
+        Thread({
+            val doneFile = File(app.cacheDir, ".dyclean_dump_done")
+            val hprofFile = File(app.cacheDir, "dy_leak.hprof")
+            try {
+                runCatching { doneFile.delete() }
+                runCatching { hprofFile.delete() }
+                System.gc()
+                Thread.sleep(250L)
+                Debug.dumpHprofData(hprofFile.absolutePath)
+                doneFile.writeText("OK\n")
+                HostRuntime.log(
+                    LogLevel.INFO,
+                    "LEAK",
+                    "HPROF 堆转储完成",
+                    "${hprofFile.name} (${hprofFile.length() / 1048576L}MB)"
+                )
+            } catch (t: Throwable) {
+                runCatching {
+                    doneFile.writeText("ERR: ${t.javaClass.simpleName}: ${t.message}\n")
+                }
+                HostRuntime.log(
+                    LogLevel.WARN,
+                    "LEAK",
+                    "HPROF 堆转储失败",
+                    "${t.javaClass.simpleName}: ${t.message}"
+                )
+            } finally {
+                hprofDumping.set(false)
+            }
+        }, "DyClean-HprofDump").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun syncHprofDumpWatcherState(app: Application) {
         if (!HostRuntime.config.verboseLogEnabled) return
         if (!hprofWatcherRunning.compareAndSet(false, true)) return
@@ -1283,45 +1848,7 @@ object MemoryGuardEngine {
                     runCatching {
                         Thread.sleep(3_000L)
                         if (!HostRuntime.config.verboseLogEnabled) return@runCatching
-                        val triggerFile = File(app.cacheDir, ".dyclean_dump_hprof")
-                        if (triggerFile.exists()) {
-                            runCatching { triggerFile.delete() }
-                            if (hprofDumping.compareAndSet(false, true)) {
-                                Thread({
-                                    val doneFile = File(app.cacheDir, ".dyclean_dump_done")
-                                    val hprofFile = File(app.cacheDir, "dy_leak.hprof")
-                                    try {
-                                        runCatching { doneFile.delete() }
-                                        runCatching { hprofFile.delete() }
-                                        System.gc()
-                                        Thread.sleep(250L)
-                                        Debug.dumpHprofData(hprofFile.absolutePath)
-                                        doneFile.writeText("OK\n")
-                                        HostRuntime.log(
-                                            LogLevel.INFO,
-                                            "LEAK",
-                                            "HPROF 堆转储完成",
-                                            "${hprofFile.name} (${hprofFile.length() / 1048576L}MB)"
-                                        )
-                                    } catch (t: Throwable) {
-                                        runCatching {
-                                            doneFile.writeText("ERR: ${t.javaClass.simpleName}: ${t.message}\n")
-                                        }
-                                        HostRuntime.log(
-                                            LogLevel.WARN,
-                                            "LEAK",
-                                            "HPROF 堆转储失败",
-                                            "${t.javaClass.simpleName}: ${t.message}"
-                                        )
-                                    } finally {
-                                        hprofDumping.set(false)
-                                    }
-                                }, "DyClean-HprofDump").apply {
-                                    isDaemon = true
-                                    start()
-                                }
-                            }
-                        }
+                        checkAndTriggerHprofDumpOnce(app)
                     }
                 }
             } finally {
@@ -1370,6 +1897,7 @@ object MemoryGuardEngine {
             override fun onActivityStarted(activity: Activity) {
                 runCatching {
                     startedActivityCount.incrementAndGet()
+                    ExtremeMemSlimmer.onForegroundChanged(inBackground = false)
                     pendingBgTrimRunnable?.let { mainHandler.removeCallbacks(it) }
                     pendingBgTrimRunnable = null
                 }
@@ -1398,6 +1926,8 @@ object MemoryGuardEngine {
                     val remainingStarted = startedActivityCount.decrementAndGet().coerceAtLeast(0)
                     if (remainingStarted == 0) {
                         startedActivityCount.set(0)
+                        foregroundEpoch++
+                        ExtremeMemSlimmer.onForegroundChanged(inBackground = true)
                         scheduleBackgroundDeepTrim(app, cl)
                     }
                     pruneDeadReferences()
@@ -1434,9 +1964,13 @@ object MemoryGuardEngine {
                             noActiveUltraDetail = noActiveUltraDetail
                         )
                         if (cfg.stripDestroyedViews && isStripEligibleOnDestroy(activity)) {
-                            stripDestroyedViewTreeImmediately(activity)
-                            scheduleStripDestroyedViewTree(activity, cl)
+                            // v6.7.0：用帧预算 <= 2.5ms 分片清道夫替代同步全树拆解，彻底消除退场 150ms 卡顿，
+                            // 同时全覆盖商城/直播/详情页/IM代理页等所有非保护 Activity
+                            GenericLifecycleTeardown.enqueueDestroyedActivity(activity)
                             clearImmLeakedActivityRefs(activity)
+                            if (activity.javaClass.name == ULTRA_DETAIL_ACTIVITY) {
+                                scheduleStripDestroyedViewTree(activity, cl)
+                            }
                         }
                         val destroyedName = activity.javaClass.name
                         if (destroyedName in PAGE_RETURN_TRIGGER_CLASSES) {
@@ -1450,8 +1984,8 @@ object MemoryGuardEngine {
     }
 
     /**
-     * 退后台 1.5s 后自动触发全通道深度放水 + Native Scudo/jemalloc 物理页归还，
-     * 避免退后台后依然长期霸占 1.5~2GB RAM 拖卡整机。
+     * 退后台 1.0s 后自动触发内存回收与 Native 分配器物理页归还，
+     * 避免退后台后长期占用过高内存；若检测到 DBgPlayService 退后台听声则降级保护音频不断流。
      */
     @Suppress("DEPRECATION")
     private fun scheduleBackgroundDeepTrim(app: Application, cl: ClassLoader) {
@@ -1466,6 +2000,8 @@ object MemoryGuardEngine {
                 if (!isTrimming.compareAndSet(false, true)) return@runCatching
                 try {
                     lastBgTrimAt.set(now)
+                    val bgAudioActive = isBackgroundAudioActive(app)
+                    GenericLifecycleTeardown.notifyFrescoTrimmablesBackground(cl)
                     val (usedMb, maxMb) = readHeapMb()
                     executeTrimInternal(
                         app = app,
@@ -1476,11 +2012,20 @@ object MemoryGuardEngine {
                         clearAllFresco = true,
                         extraTrimStackToTwo = cfg.trimStackEnabled,
                         callGcHint = false,
-                        reason = "退后台自动深度放水",
+                        reason = if (bgAudioActive) "退后台音频保护回收" else "退后台自动深度回收",
                         allowVdexMadvise = true,
                         isAutoForegroundTrim = false,
-                        isRealBackground = true
+                        isRealBackground = true,
+                        bgAudioActive = bgAudioActive
                     )
+                    if (cfg.rootAssistEnabled && !bgAudioActive) {
+                        HostRuntime.notifyRootBackgroundTrim("抖音退后台协同")
+                    }
+                    if (!bgAudioActive) {
+                        ExtremeMemSlimmer.triggerCppMemTrimAsync("退后台C++17标冷与归还", deepColdPageout = true)
+                    } else {
+                        HostRuntime.log(LogLevel.INFO, "LEAK", "检测到退后台音频播放", "已跳过预加载取消、热库裁剪与 Root 强清")
+                    }
                 } finally {
                     isTrimming.set(false)
                 }
@@ -1491,9 +2036,9 @@ object MemoryGuardEngine {
     }
 
     /**
-     * 终结“13 个僵尸 Activity 锁死 47,415 个 View 与 569 MB Native 内存”的终极外科手术（v3.4.0）：
-     * 1. onDestroy 瞬间同步先拆核心 Adapter / DraweeController / UltraDetailFeedPanel（抢在 Fragment/ViewPager 脱离前）；
-     * 2. 延迟 400ms 再次深度递归碎树（DraweeView/ImageView/ViewPager/RecyclerView/Lynx/background/removeAllViews）；
+     * 销毁阶段多波次视图与引用清理：
+     * 1. onDestroy 瞬间先拆核心 Adapter / DraweeController / UltraDetailFeedPanel；
+     * 2. 延迟 400ms 再次深度递归解绑视图；
      * 3. 清理 Android InputMethodManager 静态字段持有的已销毁 Activity 根 View。
      */
     private fun stripDestroyedViewTreeImmediately(activity: Activity) {
@@ -1532,9 +2077,9 @@ object MemoryGuardEngine {
                 if (counter[0] > 0) {
                     HostRuntime.recordViewsStripped(actSimpleName, counter[0])
                 }
-                // 页死即斩：不等回主页或退后台，立即清除已销毁 Activity 在全量 Yue.* 静态容器中的僵尸强引用
+                // 已销毁页面立即移除 Yue.* 静态容器中的过期 Activity 引用
                 cleanYuePluginDeadRefsSafely(aggressive = false)
-                // 400ms 碎树后 600ms（约销毁后 1000ms）补刀截断已销毁 Activity 业务视图强引用
+                // 400ms 清理后 600ms 补查截断已销毁 Activity 业务视图强引用
                 mainHandler.postDelayed({
                     runCatching {
                         val deadAct = actRef.get() ?: return@runCatching
@@ -1571,11 +2116,8 @@ object MemoryGuardEngine {
     }
 
     /**
-     * Wave 4 (v3.4.0) 核心外科手术：在 400ms 碎树后约 600ms 补刀，
-     * 精准切断已销毁非保护 Activity（如 UltraDetailActivity / DetailActivity / AnnieXHostActivity）
-     * 及其最多 3 层（depth=0->1->2）专属业务子对象（含已初始化的 kotlin.Lazy 包装）持有的
-     * View/Drawable/Bitmap/Adapter/ViewBinding 强引用；
-     * 使用 IdentityHashMap 防环、maxChildren=64、零集合 clear、绝不触碰系统框架与第三方模块静态根。
+     * 销毁后约 1000ms 精准断开已销毁非保护 Activity 业务子对象持有的 View/Drawable/Adapter 强引用；
+     * 使用 IdentityHashMap 防环、绝不触碰系统框架与第三方模块静态根。
      */
     private fun severDeadActivityBusinessViewRefs(act: Activity, cl: ClassLoader) {
         if (!act.isDestroyed) return
@@ -1903,7 +2445,7 @@ object MemoryGuardEngine {
             }
         }
 
-        // 关键：解绑抖音 VerticalViewPager / ViewPager / ViewPager2，瞬间斩断整片视频流 Fragment 视图树
+        // 关键：解绑抖音 VerticalViewPager / ViewPager / ViewPager2，释放离屏视频流 Fragment 视图树引用
         if (clsName.contains("ViewPager")) {
             runCatching {
                 findCachedMethod(setAdapterMethodCache, view.javaClass, "setAdapter", 1)
@@ -2017,6 +2559,178 @@ object MemoryGuardEngine {
         }
     }
 
+    private val feedPoolLIZLLLFieldCache = ConcurrentHashMap<Class<*>, FieldSlot>()
+    private val feedPoolLJFieldCache = ConcurrentHashMap<Class<*>, FieldSlot>()
+    private val x118yViewLJFFCache = ConcurrentHashMap<Class<*>, FieldSlot>()
+    private val x118yViewLJCache = ConcurrentHashMap<Class<*>, FieldSlot>()
+
+    @Volatile private var rvAndroidXCls: Class<*>? = null
+    @Volatile private var rvSupportCls: Class<*>? = null
+    @Volatile private var baseVvpCls: Class<*>? = null
+    @Volatile private var poolClassTypesInited: Boolean = false
+
+    private fun ensurePoolClassTypes(cl: ClassLoader?) {
+        if (poolClassTypesInited || cl == null) return
+        poolClassTypesInited = true
+        rvAndroidXCls = runCatching { XposedHelpers.findClassIfExists("androidx.recyclerview.widget.RecyclerView", cl) }.getOrNull()
+        rvSupportCls = runCatching { XposedHelpers.findClassIfExists("android.support.v7.widget.RecyclerView", cl) }.getOrNull()
+        baseVvpCls = runCatching { XposedHelpers.findClassIfExists("com.ss.android.ugc.aweme.common.widget.BaseVerticalViewPager", cl) }.getOrNull()
+    }
+
+    private fun unwrapDetachedViewFromPoolItem(item: Any?): View? {
+        if (item == null) return null
+        if (item is View) {
+            return if (!item.isAttachedToWindow && item.parent == null) item else null
+        }
+        val cls = item.javaClass
+        if (cls.name == "X.118y") {
+            val v1 = findCachedField(x118yViewLJFFCache, cls, "LJFF")?.get(item) as? View
+            val v2 = v1 ?: (findCachedField(x118yViewLJCache, cls, "LJ")?.get(item) as? View)
+            if (v2 != null && !v2.isAttachedToWindow && v2.parent == null) return v2
+        }
+        return null
+    }
+
+    private fun removeHashFromX118sLJ(poolObj: Any, removedItem: Any) {
+        runCatching {
+            val ljSparse = findCachedField(feedPoolLJFieldCache, poolObj.javaClass, "LJ")?.get(poolObj) as? SparseArray<*> ?: return
+            val hc = removedItem.hashCode()
+            val ihc = System.identityHashCode(removedItem)
+            for (i in 0 until ljSparse.size()) {
+                val set = ljSparse.valueAt(i) as? MutableSet<*> ?: continue
+                set.remove(hc)
+                if (ihc != hc) set.remove(ihc)
+            }
+        }
+    }
+
+    /**
+     * v7.0.0 字节码实锤精准裁剪 X.118s：
+     * 1. LIZJ (LinkedList[])：同时识别 View 与 X.118y 包装体；
+     * 2. LIZLLL (SparseArray<LinkedList>)：此前漏清的二级回收桶；
+     * 3. LJIIL (SparseArray<List<View>>)：修复此前误把 List 当 View 导致一次未清的致命 bug；
+     * 4. 同步从 LJ (SparseArray<HashSet<Int>>) 移除对应 hash 保证内部状态一致。
+     */
+    private fun pruneX118sPoolSafely(poolObj: Any, isBackground: Boolean, prunedFeedViews: IntArray) {
+        if (poolObj.javaClass.name != "X.118s") return
+        val keepCount = if (isBackground) 0 else 1
+
+        // 1. LIZJ: LinkedList[]
+        runCatching {
+            val lizjArr = findCachedField(feedPoolLIZJFieldCache, poolObj.javaClass, "LIZJ")?.get(poolObj) as? Array<*>
+            if (lizjArr != null) {
+                for (bucket in lizjArr) {
+                    val list = bucket as? LinkedList<*> ?: continue
+                    if (list.size <= keepCount) continue
+                    val it = list.iterator()
+                    while (list.size > keepCount && it.hasNext()) {
+                        val item = it.next()
+                        if (unwrapDetachedViewFromPoolItem(item) != null) {
+                            it.remove()
+                            if (item != null) removeHashFromX118sLJ(poolObj, item)
+                            prunedFeedViews[0]++
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. LIZLLL: SparseArray<LinkedList>
+        runCatching {
+            val lizlll = findCachedField(feedPoolLIZLLLFieldCache, poolObj.javaClass, "LIZLLL")?.get(poolObj) as? SparseArray<*>
+            if (lizlll != null) {
+                for (i in 0 until lizlll.size()) {
+                    val list = lizlll.valueAt(i) as? LinkedList<*> ?: continue
+                    if (list.size <= keepCount) continue
+                    val it = list.iterator()
+                    while (list.size > keepCount && it.hasNext()) {
+                        val item = it.next()
+                        if (unwrapDetachedViewFromPoolItem(item) != null) {
+                            it.remove()
+                            if (item != null) removeHashFromX118sLJ(poolObj, item)
+                            prunedFeedViews[0]++
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. LJIIL: SparseArray<List<View>>（之前误把 List 当 View 导致全漏）
+        runCatching {
+            val ljiil = findCachedField(feedPoolLJIILFieldCache, poolObj.javaClass, "LJIIL")?.get(poolObj) as? SparseArray<*>
+            if (ljiil != null) {
+                for (i in 0 until ljiil.size()) {
+                    val entry = ljiil.valueAt(i)
+                    if (entry is MutableList<*>) {
+                        if (entry.size <= keepCount) continue
+                        val it = entry.iterator()
+                        while (entry.size > keepCount && it.hasNext()) {
+                            val v = it.next()
+                            if (unwrapDetachedViewFromPoolItem(v) != null) {
+                                it.remove()
+                                prunedFeedViews[0]++
+                            }
+                        }
+                    } else if (unwrapDetachedViewFromPoolItem(entry) != null && i >= keepCount) {
+                        ljiil.removeAt(i)
+                        prunedFeedViews[0]++
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 遍历 X.118s 全局静态注册表 LJIILL（覆盖首页推荐/关注/搜索/个人主页所有视频流实例）
+     * 以及已加载时的直播布局全局 ViewPools.b。
+     */
+    private fun sweepGlobalX118sAndLiveViewPoolsSafely(cl: ClassLoader, isBackground: Boolean): Int {
+        val pruned = intArrayOf(0)
+        if (isDouyin41501()) {
+            runCatching {
+                val flc = getFindLoadedClassMethod()
+                val x118sCls = (flc?.invoke(cl, "X.118s") as? Class<*>)
+                    ?: XposedHelpers.findClassIfExists("X.118s", cl)
+                val listField = x118sCls?.let { XposedHelpers.findFieldIfExists(it, "LJIILL") }
+                listField?.isAccessible = true
+                val globalList = listField?.get(null) as? List<*>
+                if (globalList != null) {
+                    val seen = IdentityHashMap<Any, Boolean>()
+                    for (poolObj in globalList) {
+                        if (poolObj != null && seen.put(poolObj, true) == null) {
+                            pruneX118sPoolSafely(poolObj, isBackground, pruned)
+                        }
+                    }
+                }
+            }
+        }
+        // 已加载时顺带清理直播全局布局 ViewPools.b（绝不触发未加载类初始化）
+        runCatching {
+            val flc = getFindLoadedClassMethod() ?: return@runCatching
+            val livePoolsCls = flc.invoke(cl, "com.bytedance.android.live.core.tetris.layout.ViewPools") as? Class<*>
+                ?: return@runCatching
+            val bField = XposedHelpers.findFieldIfExists(livePoolsCls, "b") ?: return@runCatching
+            bField.isAccessible = true
+            val map = bField.get(null) as? MutableMap<*, *> ?: return@runCatching
+            val iter = map.entries.iterator()
+            while (iter.hasNext()) {
+                val v = iter.next().value
+                if (v is View && !v.isAttachedToWindow && v.parent == null) {
+                    runCatching { iter.remove(); pruned[0]++ }
+                } else if (v is MutableCollection<*>) {
+                    val ci = v.iterator()
+                    while (ci.hasNext()) {
+                        val item = ci.next()
+                        if (item is View && !item.isAttachedToWindow && item.parent == null) {
+                            runCatching { ci.remove(); pruned[0]++ }
+                        }
+                    }
+                }
+            }
+        }
+        return pruned[0]
+    }
+
     private fun clearRecyclerViewPoolsRecursive(
         view: View,
         depth: Int,
@@ -2026,55 +2740,31 @@ object MemoryGuardEngine {
     ) {
         if (depth > 32 || visitedCounter[0] > 6000) return
         visitedCounter[0]++
-        val viewClsName = view.javaClass.name
-        if (viewClsName.contains("RecyclerView")) {
+        ensurePoolClassTypes(view.javaClass.classLoader)
+        val isRv = (rvAndroidXCls?.isInstance(view) == true) ||
+            (rvSupportCls?.isInstance(view) == true) ||
+            view.javaClass.name.contains("RecyclerView")
+        if (isRv) {
             runCatching {
-                val pool = findCachedMethod(getRecycledViewPoolMethodCache, view.javaClass, "getRecycledViewPool", 0)
-                    ?.invoke(view)
-                if (pool != null) {
-                    findCachedMethod(poolClearMethodCache, pool.javaClass, "clear", 0)?.invoke(pool)
+                if (isBackground || !view.isShown) {
+                    GenericLifecycleTeardown.clearRecyclerViewCacheAndPoolSafely(view)
+                } else {
+                    val pool = findCachedMethod(getRecycledViewPoolMethodCache, view.javaClass, "getRecycledViewPool", 0)
+                        ?.invoke(view)
+                    if (pool != null) {
+                        findCachedMethod(poolClearMethodCache, pool.javaClass, "clear", 0)?.invoke(pool)
+                    }
                 }
             }
         }
-        if (isDouyin41501() && viewClsName.contains("VerticalViewPager")) {
+        val isVvp = (baseVvpCls?.isInstance(view) == true) || view.javaClass.name.contains("VerticalViewPager")
+        if (isDouyin41501() && isVvp) {
             runCatching {
                 val adapter = findCachedMethod(pagerGetAdapterMethodCache, view.javaClass, "getAdapter", 0)
                     ?.invoke(view) ?: return@runCatching
                 val poolField = findCachedAdapterPoolField(adapter.javaClass) ?: return@runCatching
                 val poolObj = poolField.get(adapter) ?: return@runCatching
-                if (poolObj.javaClass.name != "X.118s") return@runCatching
-
-                val lizjField = findCachedField(feedPoolLIZJFieldCache, poolObj.javaClass, "LIZJ")
-                val lizjArr = lizjField?.get(poolObj) as? Array<*>
-                if (lizjArr != null) {
-                    val keepCount = if (isBackground) 0 else 1
-                    for (bucket in lizjArr) {
-                        val list = bucket as? LinkedList<*> ?: continue
-                        if (list.size <= keepCount) continue
-                        val it = list.iterator()
-                        while (list.size > keepCount && it.hasNext()) {
-                            val item = it.next()
-                            if (item is View && !item.isAttachedToWindow && item.parent == null) {
-                                it.remove()
-                                prunedFeedViews[0]++
-                            }
-                        }
-                    }
-                }
-
-                if (isBackground) {
-                    val ljiilField = findCachedField(feedPoolLJIILFieldCache, poolObj.javaClass, "LJIIL")
-                    val sparse = ljiilField?.get(poolObj) as? SparseArray<*>
-                    if (sparse != null && sparse.size() > 0) {
-                        for (idx in sparse.size() - 1 downTo 0) {
-                            val item = sparse.valueAt(idx)
-                            if (item is View && !item.isAttachedToWindow && item.parent == null) {
-                                sparse.removeAt(idx)
-                                prunedFeedViews[0]++
-                            }
-                        }
-                    }
-                }
+                pruneX118sPoolSafely(poolObj, isBackground, prunedFeedViews)
             }
         }
         if (view is ViewGroup) {
@@ -2090,13 +2780,15 @@ object MemoryGuardEngine {
         val name = activity.javaClass.name
         val simple = activity.javaClass.simpleName
         if (name.startsWith("com.dyclean.searchmid")) return true
+        val isImZoomProxy = simple.equals("IMViewZoomProxyActivityWrapper", ignoreCase = true) ||
+            name.endsWith(".IMViewZoomProxyActivityWrapper")
         if (simple.equals("MainActivity", ignoreCase = true) ||
             name.endsWith(".main.MainActivity") ||
             name.contains(".splash.") ||
             simple.contains("Splash", ignoreCase = true) ||
             simple.contains("SettingNewVersion", ignoreCase = true) ||
             simple.contains("SettingActivity", ignoreCase = true) ||
-            name.contains(".im.") ||
+            (!isImZoomProxy && name.contains(".im.")) ||
             simple.contains("ChatRoom", ignoreCase = true) ||
             simple.contains("Conversation", ignoreCase = true) ||
             name.contains(".login.") ||
@@ -2258,7 +2950,7 @@ object MemoryGuardEngine {
     }
 
     // ------------------------------------------------------------------
-    // 3.5 二级页返回主页专项清场 + Yue.* 死对象精准止血 + 原生死 LiveData 观察者清理
+    // 3.5 二级页返回主页清理 + Yue.* 已销毁宿主引用清理 + 原生死 LiveData 观察者清理
     // ------------------------------------------------------------------
 
     /**
@@ -2349,19 +3041,18 @@ object MemoryGuardEngine {
                     }
                 }
                 val simpleFrom = destroyedName.substringAfterLast('.')
+                // Returning home is still foreground. Leave heavy work to onStop.
+                // 同一后台线程严格串行：先释放 SQLite 缓存页，再立即归还 WCDB2/HarfBuzz 与分配器空闲页，避免双线程竞态
                 backgroundWorker.execute {
+                    runCatching { SQLiteDatabase.releaseMemory() }
                     runCatching {
-                        ExtremeMemSlimmer.triggerExtremeShrink(
-                            "退出二级页返回主页专项收缩($simpleFrom)",
-                            deep = true,
-                            includeHotRxp = false
-                        )
+                        ExtremeMemSlimmer.triggerPurgeAllocatorOnly("退出二级页返回主页归还($simpleFrom)")
                     }
                 }
                 HostRuntime.log(
                     LogLevel.HIT,
                     "LEAK",
-                    "退出二级页返回主页专项清场",
+                    "退出二级页返回主页清理",
                     "来源=$simpleFrom | noActiveSearch=$noActiveSearch"
                 )
             }
@@ -2465,11 +3156,11 @@ object MemoryGuardEngine {
     }
 
     /**
-     * 针对全量 144 个 Yue.* (com.yuexin.panel) 静态容器类执行死对象外科止血：
+     * 对 Yue.* (com.yuexin.panel) 静态容器执行安全隔离清理：
      * - 通过 ClassLoader.findLoadedClass 仅访问已加载类，绝不触发 <clinit>；
      * - 绝不删除任何配置项、字符串、续火/语音/评论设置或活跃/附着中 View 与 Application Context；
-     * - 必删关联已销毁 Activity (state==2) 的僵尸条目（顺手拆离屏 View DraweeController）；
-     * - aggressive && size > 4 时清除超出 4 条的纯离屏旧条目 (state==1)。
+     * - 仅删除关联已销毁宿主 Activity (state == 2) 的过期条目（同步解绑其离屏 View DraweeController），
+     *   严禁清理 state == 1 detached View（防菜单白板），且绝不触碰 com.example.dyhelper。
      */
     private fun cleanYuePluginDeadRefsSafely(aggressive: Boolean) {
         val yueCl = resolveYueClassLoader() ?: return
@@ -2508,23 +3199,6 @@ object MemoryGuardEngine {
                             deadCnt++
                         }
                     }
-                    if (aggressive && rawMap.size > YUE_KEEP_DETACHED_CAP) {
-                        val it2 = rawMap.entries.iterator()
-                        while (rawMap.size > YUE_KEEP_DETACHED_CAP && it2.hasNext()) {
-                            val entry = it2.next()
-                            val v = entry.value
-                            val k = entry.key
-                            val st = maxOf(
-                                classifyYueEntryState(v, fgAct),
-                                classifyYueEntryState(k, fgAct)
-                            )
-                            if (st == 1) {
-                                stripYueDeadUiAsset(v, fgAct)
-                                runCatching { it2.remove() }
-                                detCnt++
-                            }
-                        }
-                    }
                 }
             }
             if (mName.contains("Synchronized")) {
@@ -2546,17 +3220,6 @@ object MemoryGuardEngine {
                             stripYueDeadUiAsset(item, fgAct)
                             runCatching { it1.remove() }
                             deadCnt++
-                        }
-                    }
-                    if (aggressive && col.size > YUE_KEEP_DETACHED_CAP) {
-                        val it2 = col.iterator()
-                        while (col.size > YUE_KEEP_DETACHED_CAP && it2.hasNext()) {
-                            val item = it2.next()
-                            if (classifyYueEntryState(item, fgAct) == 1) {
-                                stripYueDeadUiAsset(item, fgAct)
-                                runCatching { it2.remove() }
-                                detCnt++
-                            }
                         }
                     }
                 }
@@ -2622,10 +3285,6 @@ object MemoryGuardEngine {
                                     stripYueDeadUiAsset(elem, fgAct)
                                     raw.removeAt(idx)
                                     deadCnt++
-                                } else if (aggressive && raw.size() > YUE_KEEP_DETACHED_CAP && st == 1) {
-                                    stripYueDeadUiAsset(elem, fgAct)
-                                    raw.removeAt(idx)
-                                    detCnt++
                                 }
                             }
                         }
@@ -2656,8 +3315,8 @@ object MemoryGuardEngine {
             HostRuntime.log(
                 LogLevel.HIT,
                 "LEAK",
-                "第三方缓存全量止血",
-                "扫描已加载=${loadedCls}类 | 清理=$removed (deadAct=$deadCnt, detached=$detCnt)"
+                "第三方插件过期引用清理",
+                "扫描已加载=${loadedCls}类 | 清理=$removed (deadAct=$deadCnt)"
             )
         }
     }
@@ -2829,7 +3488,7 @@ object MemoryGuardEngine {
     }
 
     // ------------------------------------------------------------------
-    // 4. 7 大静态 GC Root 泄漏孤岛主动断链（页面销毁 & 高压放水双触发）
+    // 4. 静态 GC Root 泄漏孤岛主动断链（页面销毁 & 高压回收双触发）
     // ------------------------------------------------------------------
 
     private fun cleanStaticLeakIslands(
@@ -2852,7 +3511,7 @@ object MemoryGuardEngine {
             }
         }
 
-        // 4.2 详情页无活跃实例或高压放水时，清理 DetailPreloadV3 Nita 预加载池（跨版本安全）
+        // 4.2 详情页无活跃实例或高压回收时，清理 DetailPreloadV3 Nita 预加载池（跨版本安全）
         if (noActiveUltraDetail && (aggressive || destroyedClsName == ULTRA_DETAIL_ACTIVITY)) {
             runCatching {
                 val nitaCls = XposedHelpers.findClassIfExists(NITA_CLASS, cl) ?: return@runCatching
@@ -2927,7 +3586,359 @@ object MemoryGuardEngine {
                     field.set(null, null)
                 }
             }
+
+            // 4.8 切断 X.1j22.LJII -> ProxyPhoneWindowV2.mContext -> 已销毁 Activity 静态强链
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(OBF_415_FRAME_METRICS_TRACKER, cl) ?: return@runCatching
+                val field = XposedHelpers.findFieldIfExists(cls, "LJII") ?: return@runCatching
+                val win = field.get(null) as? android.view.Window ?: return@runCatching
+                val act = unwrapActivity(win.context)
+                val stale = (destroyedActivity != null && act === destroyedActivity) ||
+                    act == null ||
+                    act.isFinishing ||
+                    act.isDestroyed
+                if (stale) {
+                    val clearMethod = XposedHelpers.findMethodExactIfExists(cls, "LIZ")
+                    if (clearMethod != null) {
+                        clearMethod.invoke(null)
+                    } else {
+                        field.set(null, null)
+                    }
+                }
+            }
+
+            // 4.9 兜底清理 MessagesFragment3.E 静态 Activity 强引用（仅在类已加载且指向已销毁/正在结束的 Activity 时置空）
+            runCatching {
+                val flc = getFindLoadedClassMethod() ?: return@runCatching
+                val msgCls = flc.invoke(cl, "com.ss.android.ugc.aweme.im.sdk.module.session.rips.MessagesFragment3") as? Class<*>
+                    ?: return@runCatching
+                val field = XposedHelpers.findFieldIfExists(msgCls, "E") ?: return@runCatching
+                if (!Modifier.isStatic(field.modifiers) || !Activity::class.java.isAssignableFrom(field.type)) return@runCatching
+                field.isAccessible = true
+                val act = field.get(null) as? Activity ?: return@runCatching
+                val stale = (destroyedActivity != null && act === destroyedActivity) || act.isFinishing || act.isDestroyed
+                if (stale) {
+                    field.set(null, null)
+                }
+            }
+
+            // 4.10 兜底清理 SessionListPreUI2.E 静态单例（仅在明确持有已销毁/正在结束的 Activity l 时调 LIZIZ() 并断开 E，不触碰预初始化中 l==null 或活跃页）
+            runCatching {
+                val flc = getFindLoadedClassMethod() ?: return@runCatching
+                val preCls = flc.invoke(cl, "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.preui.SessionListPreUI2") as? Class<*>
+                    ?: return@runCatching
+                val eField = XposedHelpers.findFieldIfExists(preCls, "E") ?: return@runCatching
+                if (!Modifier.isStatic(eField.modifiers) || eField.type != preCls) return@runCatching
+                eField.isAccessible = true
+                val inst = eField.get(null) ?: return@runCatching
+                val actField = XposedHelpers.findFieldIfExists(preCls, "l")?.apply { isAccessible = true }
+                val act = actField?.get(inst) as? Activity
+                val stale = act != null && (
+                    (destroyedActivity != null && act === destroyedActivity) ||
+                        act.isFinishing ||
+                        act.isDestroyed
+                    )
+                if (stale) {
+                    var destroyOk = false
+                    runCatching {
+                        XposedHelpers.findMethodExactIfExists(preCls, "LIZIZ")?.invoke(inst)
+                        destroyOk = true
+                    }
+                    // Round 3 复核修复：LIZIZ() 在半初始化态 (h==false && x==null) 抛 NPE 时，
+                    // 不仅跳过 removeObserver 与 E=null，还跳过 LJI(false)（解绑 RecyclerView adapter/layoutManager/decoration 与清 v/u/l/n.d）和 e=DESTROYED。
+                    runCatching {
+                        val gField = XposedHelpers.findFieldIfExists(preCls, "g")?.apply { isAccessible = true }
+                        val gDone = (gField?.get(inst) as? Boolean) == true
+                        if (!destroyOk || !gDone) {
+                            val ljiOk = runCatching {
+                                val ljiMethod = XposedHelpers.findMethodExactIfExists(
+                                    preCls,
+                                    "LJI",
+                                    java.lang.Boolean.TYPE
+                                ) ?: return@runCatching false
+                                ljiMethod.invoke(inst, false)
+                                (gField?.get(inst) as? Boolean) == true
+                            }.getOrDefault(false)
+                            if (!ljiOk) {
+                                listOf("v", "u", "l").forEach { fn ->
+                                    runCatching {
+                                        XposedHelpers.findFieldIfExists(preCls, fn)
+                                            ?.apply { isAccessible = true }
+                                            ?.set(inst, null)
+                                    }
+                                }
+                                runCatching {
+                                    val nObj = XposedHelpers.findFieldIfExists(preCls, "n")
+                                        ?.apply { isAccessible = true }
+                                        ?.get(inst)
+                                    if (nObj != null) {
+                                        XposedHelpers.findFieldIfExists(nObj.javaClass, "d")
+                                            ?.apply { isAccessible = true }
+                                            ?.set(nObj, null)
+                                    }
+                                }
+                                runCatching { gField?.set(inst, true) }
+                            }
+                        }
+                    }
+                    runCatching {
+                        val stateField = XposedHelpers.findFieldIfExists(preCls, "e")?.apply { isAccessible = true }
+                        val stateCls = stateField?.type
+                        if (stateField != null && stateCls != null && stateCls.isEnum) {
+                            val destroyedEnum = stateCls.enumConstants?.firstOrNull {
+                                (it as? Enum<*>)?.name == "DESTROYED"
+                            }
+                            if (destroyedEnum != null && stateField.get(inst) !== destroyedEnum) {
+                                stateField.set(inst, destroyedEnum)
+                            }
+                        }
+                    }
+                    runCatching {
+                        val owner = XposedHelpers.findFieldIfExists(preCls, "a")
+                            ?.apply { isAccessible = true }
+                            ?.get(inst)
+                        if (owner != null) {
+                            val lc = XposedHelpers.callMethod(owner, "getLifecycle")
+                            if (lc != null) {
+                                XposedHelpers.callMethod(lc, "removeObserver", inst)
+                            }
+                        }
+                    }
+                    if (eField.get(null) === inst) {
+                        eField.set(null, null)
+                    }
+                }
+            }
+
+            // 4.11 Round 5 兜底清理 FollowRedPointHelper.LJIILJJIL (Fragment) / LJIILL (FragmentActivity)
+            // 正常由 BottomFollowTabRedPointComponent.run(104) 清理，异常销毁未走 104 时按严格已销毁守卫置空
+            runCatching {
+                val flc = getFindLoadedClassMethod() ?: return@runCatching
+                val helperCls = flc.invoke(
+                    cl,
+                    "com.ss.android.ugc.aweme.follow.tetris.component.notice.bottom.FollowRedPointHelper"
+                ) as? Class<*> ?: return@runCatching
+                val fragBaseCls = XposedHelpers.findClassIfExists("androidx.fragment.app.Fragment", cl)
+                XposedHelpers.findFieldIfExists(helperCls, "LJIILL")?.takeIf {
+                    Modifier.isStatic(it.modifiers) && Activity::class.java.isAssignableFrom(it.type)
+                }?.apply { isAccessible = true }?.let { actField ->
+                    val act = actField.get(null) as? Activity
+                    val stale = act != null && (
+                        (destroyedActivity != null && act === destroyedActivity) ||
+                            act.isFinishing ||
+                            act.isDestroyed
+                        )
+                    if (stale) {
+                        actField.set(null, null)
+                    }
+                }
+                if (fragBaseCls != null) {
+                    XposedHelpers.findFieldIfExists(helperCls, "LJIILJJIL")?.takeIf {
+                        Modifier.isStatic(it.modifiers) && fragBaseCls.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true }?.let { fragField ->
+                        val frag = fragField.get(null) ?: return@let
+                        val fragAct = runCatching {
+                            XposedHelpers.callMethod(frag, "getActivity") as? Activity
+                        }.getOrNull()
+                        val isAdded = runCatching {
+                            (XposedHelpers.callMethod(frag, "isAdded") as? Boolean) == true
+                        }.getOrDefault(false)
+                        val isResumed = runCatching {
+                            (XposedHelpers.callMethod(frag, "isResumed") as? Boolean) == true
+                        }.getOrDefault(false)
+                        val isDetached = runCatching {
+                            (XposedHelpers.callMethod(frag, "isDetached") as? Boolean) == true
+                        }.getOrDefault(false)
+                        val stale = (destroyedActivity != null && fragAct === destroyedActivity) ||
+                            (fragAct != null && (fragAct.isFinishing || fragAct.isDestroyed)) ||
+                            (isDetached && !isAdded && !isResumed)
+                        if (stale) {
+                            fragField.set(null, null)
+                        }
+                    }
+                }
+            }
+
+            // 4.12 Round 5 兜底清理 ProfileChangeDialogFragment.l（正常由 onDismiss 置空，直接 finish 宿主时防止残留；
+            // 不清 fragAct == null 以免误杀 LX/0xOY.LIZ 刚 new 出来尚未 show() 的实例）
+            runCatching {
+                val flc = getFindLoadedClassMethod() ?: return@runCatching
+                val dlgCls = flc.invoke(
+                    cl,
+                    "com.ss.android.ugc.aweme.im.profileswitch.ProfileChangeDialogFragment"
+                ) as? Class<*> ?: return@runCatching
+                val lField = XposedHelpers.findFieldIfExists(dlgCls, "l")?.takeIf {
+                    Modifier.isStatic(it.modifiers) && dlgCls.isAssignableFrom(it.type)
+                }?.apply { isAccessible = true } ?: return@runCatching
+                val dlgFrag = lField.get(null) ?: return@runCatching
+                val fragAct = runCatching {
+                    XposedHelpers.callMethod(dlgFrag, "getActivity") as? Activity
+                }.getOrNull() ?: return@runCatching
+                val isAdded = runCatching {
+                    (XposedHelpers.callMethod(dlgFrag, "isAdded") as? Boolean) == true
+                }.getOrDefault(false)
+                val isResumed = runCatching {
+                    (XposedHelpers.callMethod(dlgFrag, "isResumed") as? Boolean) == true
+                }.getOrDefault(false)
+                val stale = !isResumed && (
+                    (destroyedActivity != null && fragAct === destroyedActivity) ||
+                        fragAct.isDestroyed ||
+                        (!isAdded && fragAct.isFinishing)
+                    )
+                if (stale) {
+                    lField.set(null, null)
+                }
+            }
+
+            // 4.13 Round 6 审查新增：LynxViewContainerManager (X.1i3p.LIZLLL / X.1i3m.LIZJ)
+            // classes48.dex 实证 ALCallbacksS704S0000000_51.onActivityDestroyed 为空实现，
+            // 创建时使用 MutableContextWrapper(Activity)，仅当当前 baseContext 指向已销毁 Activity
+            // 且容器不可见、未挂载窗口时，才在主线程复刻宿主释放链（VIEW_DESTROY -> LJIJJLI -> release -> null）。
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching {
+                    val flc = getFindLoadedClassMethod() ?: return@runCatching
+                    val mgrCls = flc.invoke(cl, "X.1i3p") as? Class<*> ?: return@runCatching
+                    val l4Field = XposedHelpers.findFieldIfExists(mgrCls, "LIZLLL")?.takeIf {
+                        Modifier.isStatic(it.modifiers) && View::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true } ?: return@runCatching
+                    val bcv = l4Field.get(null) as? View ?: return@runCatching
+                    val act = unwrapActivity(bcv.context) ?: return@runCatching
+                    val isDeadAct = (destroyedActivity != null && act === destroyedActivity) || act.isDestroyed
+                    if (!isDeadAct || bcv.visibility == View.VISIBLE || bcv.isAttachedToWindow) return@runCatching
+
+                    runCatching {
+                        val eventCls = flc.invoke(cl, "X.1i3r") as? Class<*> ?: return@runCatching
+                        val destroyEnum = XposedHelpers.findFieldIfExists(eventCls, "VIEW_DESTROY")?.takeIf {
+                            Modifier.isStatic(it.modifiers)
+                        }?.get(null) ?: return@runCatching
+                        val notifyMethod = XposedHelpers.findMethodExactIfExists(mgrCls, "LIZ", eventCls)?.takeIf {
+                            Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE
+                        } ?: return@runCatching
+                        notifyMethod.invoke(null, destroyEnum)
+                    }
+                    runCatching { XposedHelpers.callMethod(bcv, "LJIJJLI") }
+                    runCatching { XposedHelpers.callMethod(bcv, "release") }
+                    l4Field.set(null, null)
+                    runCatching {
+                        val subCls = flc.invoke(cl, "X.1i3m") as? Class<*> ?: return@runCatching
+                        val subField = XposedHelpers.findFieldIfExists(subCls, "LIZJ")?.takeIf {
+                            Modifier.isStatic(it.modifiers)
+                        }?.apply { isAccessible = true } ?: return@runCatching
+                        if (subField.get(null) === bcv) {
+                            subField.set(null, null)
+                        }
+                    }
+                }
+
+                // 4.14 Round 7 实证：SecLink (X.1Wj7.LIZIZ / X.1Wiy.LIZIZ) WebView 映射残留兜底
+                // classes42.dex 实证正常 detach 会移除双 ConcurrentHashMap；若宿主销毁时未触发 detach，
+                // 仅在 WebView 未挂载且其宿主 Activity 已 DESTROYED 时 CAS 移除（零 <clinit> 副作用）。
+                runCatching {
+                    val flc = getFindLoadedClassMethod() ?: return@runCatching
+                    val secCls = flc.invoke(cl, "X.1Wj7") as? Class<*> ?: return@runCatching
+                    val l2Field = XposedHelpers.findFieldIfExists(secCls, "LIZIZ")?.takeIf {
+                        Modifier.isStatic(it.modifiers) &&
+                            java.util.concurrent.ConcurrentHashMap::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true } ?: return@runCatching
+                    val secMap = l2Field.get(null) as? java.util.concurrent.ConcurrentHashMap<*, *>
+                        ?: return@runCatching
+                    if (secMap.isEmpty()) return@runCatching
+                    val auxMap = runCatching {
+                        val auxCls = flc.invoke(cl, "X.1Wiy") as? Class<*> ?: return@runCatching null
+                        val auxField = XposedHelpers.findFieldIfExists(auxCls, "LIZIZ")?.takeIf {
+                            Modifier.isStatic(it.modifiers) &&
+                                java.util.concurrent.ConcurrentHashMap::class.java.isAssignableFrom(it.type)
+                        }?.apply { isAccessible = true } ?: return@runCatching null
+                        auxField.get(null) as? java.util.concurrent.ConcurrentHashMap<*, *>
+                    }.getOrNull()
+                    for (entry in secMap.entries) {
+                        val wv = entry.key as? WebView ?: continue
+                        val entryVal = entry.value ?: continue
+                        if (wv.isAttachedToWindow) continue
+                        val act = unwrapActivity(wv.context) ?: continue
+                        val isDead = (destroyedActivity != null && act === destroyedActivity) || act.isDestroyed
+                        if (isDead && isLifecycleDestroyed(act)) {
+                            if (secMap.remove(wv, entryVal)) {
+                                auxMap?.get(wv)?.let { auxVal ->
+                                    auxMap.remove(wv, auxVal)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4.15 Round 7 实证：AbilityCache (X.0VGP.LIZ) 内层 LinkedHashMap<FragmentActivity, IAbility> 兜底
+                // classes10.dex 实证正常 ON_DESTROY 回调 remove(activity)，但非线程安全 LinkedHashMap 若漏回调会强留 Activity。
+                // 严格主线程 + iterator.remove() + Lifecycle DESTROYED 校验，避免抢跑宿主观察者或 CME。
+                runCatching {
+                    val flc = getFindLoadedClassMethod() ?: return@runCatching
+                    val cacheCls = flc.invoke(cl, "X.0VGP") as? Class<*> ?: return@runCatching
+                    val l1Field = XposedHelpers.findFieldIfExists(cacheCls, "LIZ")?.takeIf {
+                        Modifier.isStatic(it.modifiers) && java.util.Map::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true } ?: return@runCatching
+                    val outerMap = l1Field.get(null) as? Map<*, *> ?: return@runCatching
+                    for (vgo in outerMap.values) {
+                        if (vgo == null) continue
+                        val innerField = XposedHelpers.findFieldIfExists(vgo.javaClass, "LIZIZ")?.takeIf {
+                            !Modifier.isStatic(it.modifiers) && java.util.Map::class.java.isAssignableFrom(it.type)
+                        }?.apply { isAccessible = true } ?: continue
+                        val innerMap = innerField.get(vgo) as? MutableMap<*, *> ?: continue
+                        val it = innerMap.entries.iterator()
+                        while (it.hasNext()) {
+                            val key = it.next().key
+                            val act = key as? Activity ?: continue
+                            val isDead = (destroyedActivity != null && act === destroyedActivity) || act.isDestroyed
+                            if (isDead && isLifecycleDestroyed(act)) {
+                                it.remove()
+                            }
+                        }
+                    }
+                }
+
+                // 4.16 Round 7 实证：PoiContainerLifecycleObserver (X.1EC9.LIZIZ / LIZJ) 兜底
+                // classes32.dex 实证 observer.b 强持有 Activity，仅在 Activity DESTROYED 后仍残留时双参 CAS 移除并同步 LIZJ。
+                runCatching {
+                    val flc = getFindLoadedClassMethod() ?: return@runCatching
+                    val poiCls = flc.invoke(cl, "X.1EC9") as? Class<*> ?: return@runCatching
+                    val l2Field = XposedHelpers.findFieldIfExists(poiCls, "LIZIZ")?.takeIf {
+                        Modifier.isStatic(it.modifiers) &&
+                            java.util.concurrent.ConcurrentHashMap::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true } ?: return@runCatching
+                    val l2Map = l2Field.get(null) as? java.util.concurrent.ConcurrentHashMap<*, *>
+                        ?: return@runCatching
+                    if (l2Map.isEmpty()) return@runCatching
+                    val l3Map = XposedHelpers.findFieldIfExists(poiCls, "LIZJ")?.takeIf {
+                        Modifier.isStatic(it.modifiers) &&
+                            java.util.concurrent.ConcurrentHashMap::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true }?.get(null) as? java.util.concurrent.ConcurrentHashMap<*, *>
+                    for (entry in l2Map.entries) {
+                        val key = entry.key as? String ?: continue
+                        val obs = entry.value ?: continue
+                        val actField = XposedHelpers.findFieldIfExists(obs.javaClass, "b")?.takeIf {
+                            !Modifier.isStatic(it.modifiers) && Activity::class.java.isAssignableFrom(it.type)
+                        }?.apply { isAccessible = true } ?: continue
+                        val act = runCatching { actField.get(obs) as? Activity }.getOrNull() ?: continue
+                        val isDead = (destroyedActivity != null && act === destroyedActivity) || act.isDestroyed
+                        if (isDead && isLifecycleDestroyed(act)) {
+                            if (l2Map.remove(key, obs)) {
+                                l3Map?.remove(key)
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /**
+     * 校验 Activity 的 Lifecycle 是否已进入 DESTROYED（非 LifecycleOwner 或反射异常保守返回 false，绝不抢跑宿主 ON_DESTROY）。
+     */
+    private fun isLifecycleDestroyed(act: Activity): Boolean {
+        return runCatching {
+            val lifecycle = XposedHelpers.callMethod(act, "getLifecycle") ?: return false
+            val state = XposedHelpers.callMethod(lifecycle, "getCurrentState") ?: return false
+            (state as? Enum<*>)?.name == "DESTROYED"
+        }.getOrDefault(false)
     }
 
     private fun unwrapActivity(ctx: Context?): Activity? {
@@ -2970,24 +3981,9 @@ object MemoryGuardEngine {
     }
 
     // ------------------------------------------------------------------
-    // 5. Java 堆水位检测 + 官方 DPF 全通道放水大闸 + 手动放水
+    // 5. Java 堆水位检测 + 前台/后台内存回收与手动回收
     // ------------------------------------------------------------------
 
-    private fun readNativeAllocMb(): Long {
-        return runCatching {
-            (Debug.getNativeHeapAllocatedSize() / 1048576L).coerceAtLeast(0L)
-        }.getOrDefault(0L)
-    }
-
-    private fun readSelfVmRssMb(): Long {
-        return runCatching {
-            val line = File("/proc/self/statm").useLines { it.firstOrNull() } ?: return@runCatching 0L
-            val parts = line.trim().split(Regex("\\s+"))
-            if (parts.size < 2) return@runCatching 0L
-            val residentPages = parts[1].toLongOrNull() ?: return@runCatching 0L
-            (residentPages * 4096L) / 1048576L
-        }.getOrDefault(0L)
-    }
 
     private fun isSafeForPseudoBackgroundTrim(): Boolean {
         if (startedActivityCount.get() <= 0) return false
@@ -3001,149 +3997,128 @@ object MemoryGuardEngine {
             fgSimple.contains("Wallet", ignoreCase = true))
     }
 
-    /**
-     * 借鉴 Android 18「基于时间与空闲窗口触发回收」思想的 Native + 假退后台封顶护栏双哨兵：
-     * 每 20 秒零开销抽样一次 Native Heap Alloc 与 VmRSS（/proc/self/statm），
-     * 超水位时投递到主线程 MessageQueue IdleHandler，严格等到当前帧空闲瞬间再执行
-     * 「前台假退后台瘦身」（冷文件页回收 + app.onTrimMemory(UI_HIDDEN) + 活缓存清理，绝不伪造 onStop、绝不调 System.gc()），
-     * 守住前台 1.0~1.5 GB 护栏且零黑屏、零 GC 卡顿。
-     */
+    private fun budgetEligible(): Boolean {
+        val cfg = HostRuntime.config
+        val fg = foregroundActivityRef?.get() ?: return false
+        return cfg.leakGuardEnabled && cfg.heapAutoTrimEnabled && startedActivityCount.get() > 0 &&
+            !fg.isDestroyed && !fg.isFinishing && fg.hasWindowFocus() && isSafeForPseudoBackgroundTrim()
+    }
+
+    // Read /proc off main. Only the main thread owns lifecycle and budget state.
     private fun startNativeAndIdleSentinel(app: Application, cl: ClassLoader) {
+        val budget = ForegroundBudget()
+        val reading = AtomicBoolean(false)
         val sentinel = object : Runnable {
             override fun run() {
-                runCatching {
-                    val cfg = HostRuntime.config
-                    if (cfg.leakGuardEnabled && cfg.heapAutoTrimEnabled && startedActivityCount.get() > 0) {
-                        val nativeMb = readNativeAllocMb()
-                        val rssMb = readSelfVmRssMb()
-                        val now = System.currentTimeMillis()
-                        when {
-                            (rssMb >= FG_PSEUDO_BG_RSS_THRESHOLD_MB || nativeMb >= NATIVE_HIGH_THRESHOLD_MB) &&
-                                (now - lastPseudoBgTrimAt.get() >= FG_PSEUDO_BG_COOLDOWN_MS) &&
-                                isSafeForPseudoBackgroundTrim() -> {
-                                scheduleIdleActiveCacheTrim(
-                                    app = app,
-                                    cl = cl,
-                                    aggressive = true,
-                                    nativeMb = nativeMb,
-                                    reason = "前台假退后台瘦身[RSS=${rssMb}MB,Native=${nativeMb}MB]",
-                                    pseudoBackground = true
-                                )
-                            }
-                            nativeMb >= NATIVE_HIGH_THRESHOLD_MB &&
-                                (now - lastNativeHighTrimAt.get() >= NATIVE_HIGH_COOLDOWN_MS) -> {
-                                scheduleIdleActiveCacheTrim(
-                                    app = app,
-                                    cl = cl,
-                                    aggressive = true,
-                                    nativeMb = nativeMb,
-                                    reason = "空闲窗口深度活缓存放水[Native=${nativeMb}MB]"
-                                )
-                            }
-                            nativeMb >= NATIVE_SOFT_THRESHOLD_MB &&
-                                (now - lastNativeSoftTrimAt.get() >= NATIVE_SOFT_COOLDOWN_MS) -> {
-                                scheduleIdleActiveCacheTrim(
-                                    app = app,
-                                    cl = cl,
-                                    aggressive = false,
-                                    nativeMb = nativeMb,
-                                    reason = "空闲窗口温和活缓存放水[Native=${nativeMb}MB]"
-                                )
+                mainHandler.postDelayed(this, 15_000L)
+                if (!budgetEligible() || !reading.compareAndSet(false, true)) return
+                val epoch = foregroundEpoch
+                val requested = android.os.SystemClock.elapsedRealtime()
+                try {
+                    backgroundWorker.execute {
+                        val sample = runCatching {
+                            File("/proc/self/smaps_rollup").useLines { ForegroundBudget.parse(it) }
+                        }.getOrNull()
+                        reading.set(false)
+                        mainHandler.post {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (epoch != foregroundEpoch || !budgetEligible() || now - requested > 5_000L) return@post
+                            val (pss, swap) = sample ?: return@post
+                            val due = budget.request(now, pss)
+                            HostRuntime.log(LogLevel.HIT, "MEM_BUDGET", "fg-v1",
+                                "epoch=$epoch elapsedMs=$now pssKb=$pss swapPssKb=$swap request=$due")
+                            if (due) {
+                                scheduleIdleActiveCacheTrim(app, cl, epoch, pss)
+                            } else if (pss > ForegroundBudget.LIMIT_KB) {
+                                val minGap = if (pss >= 1_250L * 1024L) 15_000L else 20_000L
+                                val lastFallback = lastFgFallbackTrimAt.get()
+                                if (now - lastFallback >= minGap && lastFgFallbackTrimAt.compareAndSet(lastFallback, now)) {
+                                    triggerForegroundOverLimitGentleTrim(cl, pss, reasonTag = "前台超线定时兜底")
+                                }
+                            } else if (pss >= 1_080L * 1024L) {
+                                val lastPre = lastFgPreemptiveTrimAt.get()
+                                if (now - lastPre >= 40_000L && lastFgPreemptiveTrimAt.compareAndSet(lastPre, now)) {
+                                    GenericLifecycleTeardown.trimFrescoAndImagePoolsForeground(cl, critical = false)
+                                    GenericLifecycleTeardown.trimMainActivityOffscreenCaches(aggressive = false)
+                                    ExtremeMemSlimmer.triggerForegroundColdPageTrimAsync("前台警戒预防冷页回收", pss)
+                                }
                             }
                         }
                     }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    reading.set(false)
                 }
-                mainHandler.postDelayed(this, NATIVE_SENTINEL_INTERVAL_MS)
             }
         }
-        mainHandler.postDelayed(sentinel, 35_000L)
-        mainHandler.postDelayed({
+        mainHandler.postDelayed(sentinel, 15_000L)
+    }
+
+    private fun triggerForegroundOverLimitGentleTrim(cl: ClassLoader, pssKb: Long, reasonTag: String) {
+        if (!budgetEligible()) return
+        GenericLifecycleTeardown.trimFrescoAndImagePoolsForeground(cl, critical = true)
+        GenericLifecycleTeardown.trimMainActivityOffscreenCaches(aggressive = true)
+        clearMainActivityRecycledViewPoolsSafely(isBackground = false)
+        removeHiddenCommentPageSafely(cl)
+        cleanYuePluginDeadRefsSafely(aggressive = false)
+        backgroundWorker.execute {
             runCatching {
-                val cfg = HostRuntime.config
-                val now = System.currentTimeMillis()
-                if (cfg.leakGuardEnabled && cfg.heapAutoTrimEnabled &&
-                    isSafeForPseudoBackgroundTrim() &&
-                    (now - lastPseudoBgTrimAt.get() >= FG_PSEUDO_BG_COOLDOWN_MS)
-                ) {
-                    val nativeMb = readNativeAllocMb()
-                    val rssMb = readSelfVmRssMb()
-                    scheduleIdleActiveCacheTrim(
-                        app = app,
-                        cl = cl,
-                        aggressive = true,
-                        nativeMb = nativeMb,
-                        reason = "冷启稳定后首轮前台假退后台[RSS=${rssMb}MB,Native=${nativeMb}MB]",
-                        pseudoBackground = true
-                    )
+                SQLiteDatabase.releaseMemory()
+                if (!ExtremeMemSlimmer.triggerForegroundColdPageTrimAsync("$reasonTag[pssKb=$pssKb]", pssKb)) {
+                    ExtremeMemSlimmer.triggerPurgeAllocatorOnly("$reasonTag[pssKb=$pssKb]")
                 }
             }
-        }, FG_PSEUDO_BG_FIRST_DELAY_MS)
+        }
     }
 
     @Suppress("DEPRECATION")
-    private fun scheduleIdleActiveCacheTrim(
-        app: Application,
-        cl: ClassLoader,
-        aggressive: Boolean,
-        nativeMb: Long,
-        reason: String,
-        pseudoBackground: Boolean = false
-    ) {
-        if (!idleTrimQueued.compareAndSet(false, true)) return
-        if (pseudoBackground) {
-            lastPseudoBgTrimAt.set(System.currentTimeMillis())
-            // 纯后台线程直发冷页回收，彻底绕过连续播视频时的主线程 IdleHandler 饥饿
-            backgroundWorker.execute {
-                runCatching {
-                    ExtremeMemSlimmer.triggerExtremeShrink("前台假退后台冷页回收", deep = true, includeHotRxp = false)
-                }.onFailure { err ->
-                    HostRuntime.log(LogLevel.WARN, "LEAK", "前台假退后台冷页回收跳过", err.message ?: "")
-                }
-            }
-        }
+    private fun scheduleIdleActiveCacheTrim(app: Application, cl: ClassLoader, epoch: Long, pssKb: Long) {
+        val ticket = Any()
+        if (!idleTrimTicket.compareAndSet(null, ticket)) return
         val handler = MessageQueue.IdleHandler {
-            idleTrimQueued.set(false)
-            val now = System.currentTimeMillis()
+            if (!idleTrimTicket.compareAndSet(ticket, null)) return@IdleHandler false
+            if (epoch != foregroundEpoch || !budgetEligible()) return@IdleHandler false
             if (!isTrimming.compareAndSet(false, true)) return@IdleHandler false
             try {
-                if (pseudoBackground) {
-                    lastPseudoBgTrimAt.set(now)
-                    lastNativeHighTrimAt.set(now)
-                    lastNativeSoftTrimAt.set(now)
-                } else if (aggressive) {
-                    lastNativeHighTrimAt.set(now)
-                    lastNativeSoftTrimAt.set(now)
-                } else {
-                    lastNativeSoftTrimAt.set(now)
-                }
                 val (usedMb, maxMb) = readHeapMb()
-                executeTrimInternal(
-                    app = app,
-                    cl = cl,
-                    beforeMb = usedMb,
-                    maxMb = maxMb,
-                    trimLevel = when {
-                        pseudoBackground -> ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-                        aggressive -> ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-                        else -> ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                    },
-                    clearAllFresco = aggressive || pseudoBackground,
-                    extraTrimStackToTwo = (aggressive || pseudoBackground) && HostRuntime.config.trimStackEnabled,
-                    callGcHint = false,
-                    reason = reason,
-                    allowVdexMadvise = false,
-                    isAutoForegroundTrim = true,
-                    isRealBackground = false
-                )
-                if (!aggressive && !pseudoBackground) {
-                    // 温和放水后仅做异步 Native Allocator Purge，绝不盲踢热 base.vdex 避免缺页卡顿
+                val overHardLimit = pssKb > ForegroundBudget.LIMIT_KB
+                val cfg = HostRuntime.config
+                GenericLifecycleTeardown.trimFrescoAndImagePoolsForeground(cl, critical = overHardLimit)
+                GenericLifecycleTeardown.trimMainActivityOffscreenCaches(aggressive = overHardLimit)
+                if (overHardLimit) {
+                    executeTrimInternal(
+                        app = app, cl = cl, beforeMb = usedMb, maxMb = maxMb,
+                        trimLevel = ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+                        clearAllFresco = true, extraTrimStackToTwo = cfg.trimStackEnabled, callGcHint = false,
+                        reason = "前台预算超线回收[pssKb=$pssKb]", allowVdexMadvise = false,
+                        isAutoForegroundTrim = false, isRealBackground = false,
+                        skipNativePurge = true
+                    )
+                    GenericLifecycleTeardown.enqueueOffscreenMainActivityScan(reason = "前台预算超线离屏巡检")
                     backgroundWorker.execute {
                         runCatching {
-                            val handled = runCatching {
-                                ExtremeMemSlimmer.triggerPurgeAllocatorOnly("温和放水后归还Native页")
-                            }.getOrDefault(false)
-                            if (!handled) {
-                                ExtremeMemSlimmer.triggerLightNativePurgeOnly("温和放水后归还Native页")
+                            SQLiteDatabase.releaseMemory()
+                            if (!ExtremeMemSlimmer.triggerForegroundColdPageTrimAsync("前台预算超线冷页回收", pssKb)) {
+                                ExtremeMemSlimmer.triggerPurgeAllocatorOnly("前台预算超线归还空闲页")
+                            }
+                        }
+                    }
+                } else {
+                    executeTrimInternal(
+                        app = app, cl = cl, beforeMb = usedMb, maxMb = maxMb,
+                        trimLevel = ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE,
+                        clearAllFresco = false, extraTrimStackToTwo = false, callGcHint = false,
+                        reason = "前台预算温和回收[pssKb=$pssKb]", allowVdexMadvise = false,
+                        isAutoForegroundTrim = false, isRealBackground = false,
+                        skipNativePurge = true
+                    )
+                    clearMainActivityRecycledViewPoolsSafely(isBackground = false)
+                    removeHiddenCommentPageSafely(cl)
+                    cleanYuePluginDeadRefsSafely(aggressive = false)
+                    backgroundWorker.execute {
+                        runCatching {
+                            SQLiteDatabase.releaseMemory()
+                            if (!ExtremeMemSlimmer.triggerForegroundColdPageTrimAsync("前台预算预警冷页回收", pssKb)) {
+                                ExtremeMemSlimmer.triggerPurgeAllocatorOnly("前台预算预警归还空闲页")
                             }
                         }
                     }
@@ -3157,12 +4132,19 @@ object MemoryGuardEngine {
             runCatching {
                 Looper.getMainLooper().queue.addIdleHandler(handler)
             }.onFailure {
-                idleTrimQueued.set(false)
+                idleTrimTicket.compareAndSet(ticket, null)
             }
         }
+        // 超线场景下连刷 2.5s 无 Idle 时执行温和兜底，避免长期饿死
+        mainHandler.postDelayed({
+            if (pssKb > ForegroundBudget.LIMIT_KB && epoch == foregroundEpoch && idleTrimTicket.compareAndSet(ticket, null)) {
+                runCatching { Looper.getMainLooper().queue.removeIdleHandler(handler) }
+                triggerForegroundOverLimitGentleTrim(cl, pssKb, reasonTag = "前台超线Idle超时兜底")
+            }
+        }, 2_500L)
         // 兜底：若用户持续不停滑动超过 12 秒无 Idle，自动重置排队标志等下一轮
         mainHandler.postDelayed({
-            if (idleTrimQueued.compareAndSet(true, false)) {
+            if (idleTrimTicket.compareAndSet(ticket, null)) {
                 runCatching { Looper.getMainLooper().queue.removeIdleHandler(handler) }
             }
         }, 12_000L)
@@ -3210,7 +4192,7 @@ object MemoryGuardEngine {
                         clearAllFresco = true,
                         extraTrimStackToTwo = cfg.trimStackEnabled,
                         callGcHint = false,
-                        reason = "自动放水[高压线 ${criticalThreshold}MB]",
+                        reason = "自动回收[高压线 ${criticalThreshold}MB]",
                         allowVdexMadvise = false,
                         isAutoForegroundTrim = true
                     )
@@ -3233,7 +4215,7 @@ object MemoryGuardEngine {
                         clearAllFresco = false,
                         extraTrimStackToTwo = false,
                         callGcHint = false,
-                        reason = "自动放水[警戒线 ${warnThreshold}MB]",
+                        reason = "自动回收[警戒线 ${warnThreshold}MB]",
                         allowVdexMadvise = false,
                         isAutoForegroundTrim = true
                     )
@@ -3265,7 +4247,7 @@ object MemoryGuardEngine {
                 clearAllFresco = true,
                 extraTrimStackToTwo = false,
                 callGcHint = true,
-                reason = "用户手动触发立即放水",
+                reason = "用户手动触发立即回收",
                 allowVdexMadvise = false,
                 isAutoForegroundTrim = false
             )
@@ -3287,8 +4269,11 @@ object MemoryGuardEngine {
         reason: String,
         allowVdexMadvise: Boolean = false,
         isAutoForegroundTrim: Boolean = false,
-        isRealBackground: Boolean = false
+        isRealBackground: Boolean = false,
+        skipNativePurge: Boolean = false,
+        bgAudioActive: Boolean = false
     ): Pair<Int, Int> {
+        val effectiveBgAudioActive = bgAudioActive || (isRealBackground && isBackgroundAudioActive(app))
         val aggressive = clearAllFresco
         var noActiveSearch = false
         var noActiveUltraDetail = false
@@ -3304,7 +4289,7 @@ object MemoryGuardEngine {
         // 2. Nita 异步预加载 View 缓存池官方清理（规避 Nita.onTrimMemory 空实现漏洞）
         val nitaExplicitRequested = isDouyin41501() && (allowVdexMadvise || clearAllFresco)
         if (nitaExplicitRequested) {
-            if (clearNitaCacheExplicitly(cl)) {
+            if (clearNitaCacheExplicitly(cl, aggressive = aggressive || isRealBackground)) {
                 actions.add("NitaCacheClear")
             }
         } else {
@@ -3323,17 +4308,30 @@ object MemoryGuardEngine {
         }
         clearKevaMemorySafely(cl, clearMode = if (aggressive) 0 else 1)
 
-        // 6. 高压放水 / 退后台 / 手动放水：取消视频后台预加载 + 清理首页离屏 RecyclerViewPool + 安全摘除首页隐藏评论容器 + 原生内存页 Purge + 清理游离静态孤岛
+        // 6. 高压回收 / 退后台 / 手动回收：按音频门控决定是否取消视频预加载、清理离屏 View 池与原生内存页归还
+        if (aggressive || isRealBackground) {
+            runCatching { checkAndTriggerHprofDumpOnce(app) }
+        }
         if (aggressive) {
-            cancelVideoPreloadsSafely(cl)
+            if (!effectiveBgAudioActive) {
+                cancelVideoPreloadsSafely(cl, isRealBackground = isRealBackground)
+            }
+            sweepGlobalX118sAndLiveViewPoolsSafely(cl, isBackground = isRealBackground)
             clearMainActivityRecycledViewPoolsSafely(isBackground = isRealBackground)
             removeHiddenCommentPageSafely(cl)
-            purgeNativeAllocatorSafely(allowVdexMadvise = allowVdexMadvise, isRealBackground = isRealBackground)
+            if (!skipNativePurge) {
+                purgeNativeAllocatorSafely(
+                    allowVdexMadvise = allowVdexMadvise,
+                    isRealBackground = isRealBackground,
+                    bgAudioActive = effectiveBgAudioActive
+                )
+            }
             if (isRealBackground && clearLifeServiceImCacheSafely(cl)) {
                 actions.add("LsImClear")
             }
             cleanYuePluginDeadRefsSafely(aggressive = true)
             cleanHostDeadLiveDataObserversSafely(cl)
+            PerfTurboEngine.allowHighThreadPoolCoreTimeoutIfInitialized(cl)
             cleanStaticLeakIslands(
                 cl = cl,
                 destroyedActivity = null,
@@ -3396,21 +4394,14 @@ object MemoryGuardEngine {
         }
     }
 
+
+
     private fun clearNitaCacheSafely(cl: ClassLoader) {
-        runCatching {
-            val cache = getTrimTargetCache(cl)
-            val mField = cache.nitaMmFieldM
-            val fField = cache.nitaMmFieldF
-            if (mField != null && mField.get(null) == null) return
-            if (fField != null && fField.get(null) == null) return
-            cache.nitaClearMethod?.invoke(null)
-        }.onFailure { err ->
-            HostRuntime.log(LogLevel.WARN, "LEAK", "Nita View 池清理跳过", err.message ?: "")
-        }
+        clearNitaCacheExplicitly(cl, aggressive = false)
     }
 
     /**
-     * 退后台 / 手动高压深度放水显式调用 com.bytedance.nita.Nita.LJ()：
+     * 退后台 / 手动高压回收显式调用 com.bytedance.nita.Nita.LJ()：
      * 仅执行 MemoryManager.f.clear()，绝不破坏 INitaView 注册表。
      */
     private fun clearLifeServiceImCacheSafely(cl: ClassLoader): Boolean {
@@ -3439,7 +4430,7 @@ object MemoryGuardEngine {
         }.getOrDefault(false)
     }
 
-    private fun clearNitaCacheExplicitly(cl: ClassLoader): Boolean {
+    private fun clearNitaCacheExplicitly(cl: ClassLoader, aggressive: Boolean = false): Boolean {
         return runCatching {
             val cache = getTrimTargetCache(cl)
             val mField = cache.nitaMmFieldM
@@ -3447,7 +4438,58 @@ object MemoryGuardEngine {
             if (mField != null && mField.get(null) == null) return@runCatching false
             if (fField != null && fField.get(null) == null) return@runCatching false
             val method = cache.nitaClearMethod ?: return@runCatching false
-            method.invoke(null)
+            val receiver = if (Modifier.isStatic(method.modifiers)) {
+                null
+            } else {
+                cache.nitaCls?.let { XposedHelpers.findFieldIfExists(it, "INSTANCE")?.get(null) }
+            }
+            method.invoke(receiver)
+
+            // 同步清理 Nita MemoryManager.g（ConcurrentHashMap<Int, ArrayList<String>>）中已销毁 Activity 的残留键值
+            runCatching {
+                val gMap = cache.nitaMmFieldG?.get(null) as? MutableMap<*, *>
+                if (gMap != null && gMap.isNotEmpty()) {
+                    val liveHashes = HashSet<Int>(8)
+                    mainActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }?.let {
+                        liveHashes.add(System.identityHashCode(it))
+                        liveHashes.add(it.hashCode())
+                    }
+                    foregroundActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }?.let {
+                        liveHashes.add(System.identityHashCode(it))
+                        liveHashes.add(it.hashCode())
+                    }
+                    synchronized(stackLock) {
+                        for (ref in nestedStack) {
+                            val a = ref.get() ?: continue
+                            if (!a.isFinishing && !a.isDestroyed) {
+                                liveHashes.add(System.identityHashCode(a))
+                                liveHashes.add(a.hashCode())
+                            }
+                        }
+                    }
+                    val iter = gMap.entries.iterator()
+                    while (iter.hasNext()) {
+                        val k = iter.next().key as? Int ?: continue
+                        if (k !in liveHashes) {
+                            runCatching { iter.remove() }
+                        }
+                    }
+                }
+            }
+
+            // 高压/退后台时清理评论预加载缓存（仅在类已加载时反射，绝不触发类加载）
+            if (aggressive) {
+                runCatching {
+                    val flc = getFindLoadedClassMethod() ?: return@runCatching
+                    val preloadCls = flc.invoke(cl, "com.ss.android.ugc.aweme.ml.impl.comment.SmartCommentPreloadServiceImpl") as? Class<*>
+                        ?: return@runCatching
+                    val cacheField = XposedHelpers.findFieldIfExists(preloadCls, "preloadRealResultCache") ?: return@runCatching
+                    cacheField.isAccessible = true
+                    if (Modifier.isStatic(cacheField.modifiers)) {
+                        (cacheField.get(null) as? MutableMap<*, *>)?.clear()
+                    }
+                }
+            }
             true
         }.onFailure { err ->
             HostRuntime.log(LogLevel.WARN, "LEAK", "NitaCacheClear 执行跳过", err.message ?: "")
@@ -3476,6 +4518,9 @@ object MemoryGuardEngine {
                 }.getOrDefault(false)
                 if (nativeLoaded) {
                     cache.lynxClearBytecodeMethod?.invoke(null, "", true)
+                    // 41.5.0 字节码 + liblynx.so 反汇编实证：
+                    // 1) trimMemory(2) 已通过 X.1Rvm -> X.1Rvq.LIZ(2) 触发 onLowMemory() 与 nativeOnMemoryPressure(2)，切勿重复调用；
+                    // 2) nativeCleanExternalCache() (0x31ddd0) 仅清空 GetExternalEnv/IsJSBTimingURLMatched 两个配置 KV map，并非图片/JS/模板缓存，故不调用。
                 }
             }
         }.onFailure { err ->
@@ -3535,42 +4580,222 @@ object MemoryGuardEngine {
         }
     }
 
-    private fun cancelVideoPreloadsSafely(cl: ClassLoader) {
+    private fun hookBackgroundAudioService(cl: ClassLoader) {
+        runCatching {
+            val svcCls = XposedHelpers.findClassIfExists(DBG_PLAY_SERVICE_CLASS, cl) ?: return@runCatching
+            XposedBridge.hookAllMethods(svcCls, "onStartCommand", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val svc = param.thisObject ?: return
+                    dbgPlayServiceRef = WeakReference(svc)
+                    dbgPlayServiceActiveCount.compareAndSet(0, 1)
+                }
+            })
+            XposedBridge.hookAllMethods(svcCls, "onCreate", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val svc = param.thisObject ?: return
+                    dbgPlayServiceRef = WeakReference(svc)
+                }
+            })
+            XposedBridge.hookAllMethods(svcCls, "onDestroy", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val svc = param.thisObject
+                    if (dbgPlayServiceRef?.get() === svc) {
+                        dbgPlayServiceRef = null
+                    }
+                    dbgPlayServiceActiveCount.set(0)
+                }
+            })
+        }
+    }
+
+    /**
+     * 退后台听声音（DBgPlayService）活跃检测：
+     * 综合检测宿主 DBgPlayService 存活及媒体会话状态，以及系统 AudioManager 媒体播放活跃状态。
+     */
+    fun isBackgroundAudioActive(app: Application): Boolean {
+        val svc = dbgPlayServiceRef?.get()
+        if (svc != null) {
+            val hasSession = runCatching {
+                val ms = XposedHelpers.getObjectField(svc, "j")
+                if (ms != null) {
+                    val isActive = runCatching { XposedHelpers.callMethod(ms, "isActive") as? Boolean }.getOrNull()
+                    isActive == true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+            val hasStateFlag = runCatching {
+                XposedHelpers.getBooleanField(svc, "i")
+            }.getOrDefault(false)
+            if (hasSession || hasStateFlag || dbgPlayServiceActiveCount.get() > 0) {
+                return true
+            }
+        }
+        val am = runCatching { app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+        if (am != null) {
+            val musicActive = runCatching { am.isMusicActive }.getOrDefault(false)
+            if (musicActive) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val hasMediaUsage = runCatching {
+                        am.activePlaybackConfigurations.any { cfg ->
+                            val usage = cfg.audioAttributes?.usage
+                            usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_UNKNOWN
+                        }
+                    }.getOrDefault(true)
+                    if (hasMediaUsage) return true
+                } else {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun cancelVideoPreloadsSafely(cl: ClassLoader, isRealBackground: Boolean = false) {
+        val hostApp = HostRuntime.appContext as? Application
+        if (hostApp != null && isBackgroundAudioActive(hostApp)) {
+            return
+        }
         runCatching {
             getTrimTargetCache(cl).ttCancelPreloadsMethod?.invoke(null)
         }.onFailure { err ->
             HostRuntime.log(LogLevel.WARN, "LEAK", "视频预加载取消跳过", err.message ?: "")
         }
+        // v6.5.0 / Round 3 实证修正：
+        // 1) AVMDLDataLoader.clearNetinfoCache() 安全保留；
+        // 2) tryToClearCachesByUsedTime(long) 在 libavmdlv2.so 0x6b33c (vtable+0x148) 并非按时间清理：
+        //    MDLFileManager(0x265078) 为空 ret(0xfb114)，MDLFileManagerNg(0x2693b8) 为 0x15fca8(忽视时间戳并 new(0x188) 追加 mdlUpload 目录)，
+        //    必须停止调用；合法过期文件清理 JNI 为 cleanCacheDirForExpiredFiles(dir, expiredSec)（相对秒数），弱网禁流量下暂不删磁盘视频缓存。
+        // 3) 后台非听声态顺带温和修剪 EnginePreloader 两个零淘汰 ConcurrentHashMap（LJJIIJ / LJJIIJZLJL）。
+        backgroundWorker.execute {
+            runCatching {
+                val mdlCls = XposedHelpers.findClassIfExists(
+                    "com.ss.mediakit.medialoader.AVMDLDataLoader",
+                    cl
+                ) ?: return@runCatching
+                val inst = XposedHelpers.callStaticMethod(mdlCls, "getInstance") ?: return@runCatching
+                runCatching { XposedHelpers.callMethod(inst, "clearNetinfoCache") }
+            }
+            if (isRealBackground) {
+                runCatching { PerfTurboEngine.trimEnginePreloaderMapsSafely(maxKeep = 16) }
+                runCatching { clearRipsPrebuiltHoldersSafely() }
+                runCatching { clearBdxXPoolCachesSafely(cl) }
+                // hostApp != null && !isBackgroundAudioActive 已确保仅在后台非听声态释放空闲 AudioTrack
+                if (hostApp != null) {
+                    runCatching { PerfTurboEngine.trimAudioTrackPoolsSafely(cl, keepMax = 0) }
+                }
+            }
+        }
     }
 
     private fun removeHiddenCommentPageSafely(cl: ClassLoader) {
         if (!isDouyin41501()) return
-        val fgAct = foregroundActivityRef?.get() ?: return
-        if (fgAct.isFinishing || fgAct.isDestroyed) return
         val cache = getTrimTargetCache(cl)
         val hostFragActCls = cache.hostFragActCls ?: return
-        if (!hostFragActCls.isInstance(fgAct)) return
+        val candidateAct = foregroundActivityRef?.get()?.takeIf {
+            !it.isFinishing && !it.isDestroyed && hostFragActCls.isInstance(it)
+        } ?: mainActivityRef?.get()?.takeIf {
+            !it.isFinishing && !it.isDestroyed && hostFragActCls.isInstance(it)
+        } ?: return
 
         runOnMainThread {
-            if (fgAct.isFinishing || fgAct.isDestroyed) return@runOnMainThread
-            // 第 3 参 checkShowing = true，宿主内部检查当前若正在展示评论则自动跳过，零误伤
-            cache.commentHelperRemoveMethod?.invoke(null, fgAct, true, true)
+            if (candidateAct.isFinishing || candidateAct.isDestroyed) return@runOnMainThread
+            // 1. 原有 comment_page 宿主安全摘除（第 3 参 checkShowing = true，展示中自动跳过）
+            runCatching {
+                cache.commentHelperRemoveMethod?.invoke(null, candidateAct, true, true)
+            }
+            // 2. 41.5.0 巡检 supportFragmentManager 及 1 层 childFragmentManager 中堆积的隐藏评论 Fragment
+            runCatching {
+                val rootFm = XposedHelpers.callMethod(candidateAct, "getSupportFragmentManager") ?: return@runCatching
+                val totalVisited = intArrayOf(0)
+                val totalRemoved = intArrayOf(0)
+                val totalPruned = intArrayOf(0)
+
+                fun sweepFm(fm: Any, depth: Int) {
+                    val frags = runCatching { XposedHelpers.callMethod(fm, "getFragments") as? List<*> }.getOrNull() ?: return
+                    val hiddenComments = ArrayList<Any>()
+                    for (item in frags) {
+                        val f = item ?: continue
+                        val fn = f.javaClass.name
+                        val isCommentFrag = fn.endsWith(".CommentListPageFragment") ||
+                            fn.endsWith(".CommentListFragment") ||
+                            fn.endsWith(".CommentListPageDialogFragment") ||
+                            fn.endsWith(".CommentFeedFragment")
+                        if (isCommentFrag) {
+                            val isResumed = (runCatching { XposedHelpers.callMethod(f, "isResumed") as? Boolean }.getOrNull()) == true
+                            val isHidden = (runCatching { XposedHelpers.callMethod(f, "isHidden") as? Boolean }.getOrNull()) == true
+                            val isAdded = (runCatching { XposedHelpers.callMethod(f, "isAdded") as? Boolean }.getOrNull()) == true
+                            val fv = runCatching { XposedHelpers.callMethod(f, "getView") as? View }.getOrNull()
+                            val shown = fv?.isShown == true
+                            if (!shown && (isHidden || !isResumed)) {
+                                // 清空 CommentRecyclerView(字段 t) 与整棵子视图池
+                                val rv = runCatching { XposedHelpers.getObjectField(f, "t") as? View }.getOrNull()
+                                if (rv != null) {
+                                    clearRecyclerViewPoolsRecursive(rv, 0, totalVisited, isBackground = true, prunedFeedViews = totalPruned)
+                                }
+                                if (fv != null && fv !== rv) {
+                                    clearRecyclerViewPoolsRecursive(fv, 0, totalVisited, isBackground = true, prunedFeedViews = totalPruned)
+                                }
+                                if (isAdded) {
+                                    hiddenComments.add(f)
+                                }
+                            }
+                        } else if (depth < 1) {
+                            val childFm = runCatching { XposedHelpers.callMethod(f, "getChildFragmentManager") }.getOrNull()
+                            if (childFm != null && childFm !== fm) {
+                                sweepFm(childFm, depth + 1)
+                            }
+                        }
+                    }
+                    // 同一 FragmentManager 若堆积超过 1 个隐藏评论 Fragment，安全摘除较老的（保留最新 1 个热复用）
+                    val stateSaved = (runCatching { XposedHelpers.callMethod(fm, "isStateSaved") as? Boolean }.getOrNull()) == true
+                    if (!stateSaved && hiddenComments.size > 1) {
+                        val tx = runCatching { XposedHelpers.callMethod(fm, "beginTransaction") }.getOrNull()
+                        if (tx != null) {
+                            for (idx in 0 until hiddenComments.size - 1) {
+                                runCatching {
+                                    XposedHelpers.callMethod(tx, "remove", hiddenComments[idx])
+                                    totalRemoved[0]++
+                                }
+                            }
+                            runCatching { XposedHelpers.callMethod(tx, "commitAllowingStateLoss") }
+                        }
+                    }
+                }
+
+                sweepFm(rootFm, 0)
+                if (totalVisited[0] > 0 || totalRemoved[0] > 0) {
+                    HostRuntime.log(
+                        LogLevel.HIT,
+                        "LEAK",
+                        "隐藏评论 Fragment 巡检清理",
+                        "removed=${totalRemoved[0]} | poolVisited=${totalVisited[0]}"
+                    )
+                }
+            }
         }
     }
 
-    private fun purgeNativeAllocatorSafely(allowVdexMadvise: Boolean, isRealBackground: Boolean = false) {
+    private fun purgeNativeAllocatorSafely(
+        allowVdexMadvise: Boolean,
+        isRealBackground: Boolean = false,
+        bgAudioActive: Boolean = false
+    ) {
         backgroundWorker.execute {
             runCatching {
                 if (allowVdexMadvise) {
-                    val tag = if (isRealBackground) "退后台联动深度收缩" else "前台假退后台冷页回收"
-                    ExtremeMemSlimmer.triggerExtremeShrink(tag, deep = true, includeHotRxp = isRealBackground)
-                } else {
-                    val handled = runCatching {
-                        ExtremeMemSlimmer.triggerPurgeAllocatorOnly("前台放水异步归还Native页")
-                    }.getOrDefault(false)
-                    if (!handled) {
-                        ExtremeMemSlimmer.triggerLightNativePurgeOnly("前台放水异步归还Native页")
+                    val tag = if (isRealBackground) {
+                        if (bgAudioActive) "退后台音频保护收缩" else "退后台联动深度收缩"
+                    } else {
+                        "前台冷页回收"
                     }
+                    ExtremeMemSlimmer.triggerExtremeShrink(
+                        tag,
+                        deep = true,
+                        includeHotRxp = isRealBackground && !bgAudioActive
+                    )
+                } else {
+                    ExtremeMemSlimmer.triggerPurgeAllocatorOnly("前台回收异步归还Native页")
                 }
             }.onFailure { err ->
                 HostRuntime.log(LogLevel.WARN, "LEAK", "Native 物理页 Purge 跳过", err.message ?: "")

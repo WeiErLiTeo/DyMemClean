@@ -585,7 +585,7 @@ object HostRuntime {
         log(
             LogLevel.HIT,
             "LEAK",
-            "已剥离僵尸页 $activityName 共 $viewCount 个离屏 View",
+            "已清理已销毁页 $activityName 共 $viewCount 个离屏 View",
             "累计已释放离屏 View: $total"
         )
         pushStatusSnapshot()
@@ -614,7 +614,7 @@ object HostRuntime {
         log(
             LogLevel.HIT,
             "LEAK",
-            "内存放水完成: ${beforeMb}MB -> ${afterMb}MB（释放 ${freed}MB）",
+            "内存回收完成: ${beforeMb}MB -> ${afterMb}MB（释放 ${freed}MB）",
             reason
         )
         pushStatusSnapshot()
@@ -641,7 +641,7 @@ object HostRuntime {
         }
         val afterMb = ((rt.totalMemory() - rt.freeMemory()) / 1048576L).toInt().coerceAtLeast(0)
         javaHeapMaxMb.set(maxMb)
-        recordHeapTrim(beforeMb, afterMb, "手动触发基础放水")
+        recordHeapTrim(beforeMb, afterMb, "手动触发基础回收")
         return beforeMb to afterMb
     }
 
@@ -688,6 +688,23 @@ object HostRuntime {
 
     fun getMemoryLogs(): List<LogEntry> = synchronized(memoryLogs) {
         memoryLogs.toList().asReversed()
+    }
+
+    fun notifyRootBackgroundTrim(reason: String) {
+        if (!config.rootAssistEnabled) return
+        val ctx = appContext ?: return
+        runCatching {
+            bridgeScheduler.execute {
+                runCatching {
+                    ctx.contentResolver.call(
+                        BridgeContract.URI,
+                        BridgeContract.METHOD_ROOT_BG_TRIM,
+                        reason,
+                        null
+                    )
+                }
+            }
+        }
     }
 
     fun clearLogs() {

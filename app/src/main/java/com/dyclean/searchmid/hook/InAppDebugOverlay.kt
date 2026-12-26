@@ -377,7 +377,7 @@ object InAppDebugOverlay {
         memRow.addView(metricPill(activity, "Java 堆", heapText, heapColor))
         memRow.addView(metricPill(activity, "套娃栈", "${snap.nestedStackDepth}/${cfg.maxNestedStackDepth}", "#38BDF8"))
         memRow.addView(metricPill(activity, "拦小程序", "${snap.miniAppPreloadsBlocked}", "#F59E0B"))
-        memRow.addView(metricPill(activity, "累计放水", "${snap.totalHeapFreedMb}M", "#2EE6A6"))
+        memRow.addView(metricPill(activity, "累计回收", "${snap.totalHeapFreedMb}M", "#2EE6A6"))
         card.addView(memRow)
 
         val nodeScroll = HorizontalScrollView(activity).apply {
@@ -502,10 +502,10 @@ object InAppDebugOverlay {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(activity, 10) }
         }
-        actionRow.addView(actionButton(activity, "放水", "#143D33", "#2EE6A6") {
+        actionRow.addView(actionButton(activity, "回收", "#143D33", "#2EE6A6") {
             val (beforeMb, afterMb) = HostRuntime.triggerManualMemoryTrim()
             val freed = (beforeMb - afterMb).coerceAtLeast(0)
-            SafeToast.show("已放水 ${beforeMb}MB -> ${afterMb}MB（释放 ${freed}MB）", force = true)
+            SafeToast.show("已回收 ${beforeMb}MB -> ${afterMb}MB（释放 ${freed}MB）", force = true)
             refreshOverlay(activity)
         })
         actionRow.addView(actionButton(activity, "复制日志", "#1E3A5F", "#E0F2FE") {
@@ -644,7 +644,7 @@ object InAppDebugOverlay {
             appendLine("抖音版本: ${snap.hostVersionName} (${snap.hostVersionCode})")
             appendLine("定位方式: ${snap.resolveSource}")
             appendLine("统计: 净化命中=${snap.purifyHits}, 拦预请求=${snap.blockedPrefetches}, 媒体保存=${snap.mediaSaveHits}, 报错=${snap.errorCount}")
-            appendLine("内存护卫: Java堆=${snap.javaHeapUsedMb}/${snap.javaHeapMaxMb}MB, 套娃栈=${snap.nestedStackDepth}, 拦预热=${snap.miniAppPreloadsBlocked}, 裁页=${snap.activitiesTrimmed}, 放水=${snap.heapTrimCount}次(累计${snap.totalHeapFreedMb}MB)")
+            appendLine("内存护卫: Java堆=${snap.javaHeapUsedMb}/${snap.javaHeapMaxMb}MB, 套娃栈=${snap.nestedStackDepth}, 拦预热=${snap.miniAppPreloadsBlocked}, 裁页=${snap.activitiesTrimmed}, 回收=${snap.heapTrimCount}次(累计${snap.totalHeapFreedMb}MB)")
             appendLine("--- 节点状态 ---")
             HookNodeId.entries.forEach { id ->
                 val st = snap.nodeStatuses[id]

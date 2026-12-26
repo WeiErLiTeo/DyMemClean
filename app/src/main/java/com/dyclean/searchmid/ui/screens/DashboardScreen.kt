@@ -46,8 +46,11 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import com.dyclean.searchmid.root.RootTelemetrySnapshot
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -75,10 +78,16 @@ import com.dyclean.searchmid.ui.theme.DyThemeTokens
 fun DashboardScreen(
     config: UiConfig,
     snapshot: UiSnapshot,
+    rootTelemetry: RootTelemetrySnapshot = RootTelemetrySnapshot(),
+    isRootBusy: Boolean = false,
     isSyncing: Boolean,
     onToggleMaster: (Boolean) -> Unit,
     onToggleCommentSave: (Boolean) -> Unit,
     onToggleLeakGuard: (Boolean) -> Unit,
+    onToggleRootAssist: (Boolean) -> Unit = {},
+    onRootDeepTrim: () -> Unit = {},
+    onRootFixBridge: () -> Unit = {},
+    onRootRestartDouyin: () -> Unit = {},
     onOpenModulesSearch: () -> Unit,
     onOpenModulesLive: () -> Unit,
     onOpenModulesLeakGuard: () -> Unit,
@@ -101,7 +110,7 @@ fun DashboardScreen(
             )
         }
 
-        // 2. 三引擎主控 Bento 开关卡片
+        // 2. 主要功能 Bento 开关卡片
         item(key = "dash_controls_header", contentType = "header") {
             val activeCount = listOf(
                 config.masterEnabled,
@@ -109,8 +118,8 @@ fun DashboardScreen(
                 config.leakGuardEnabled
             ).count { it }
             ExpressiveSectionHeader(
-                title = "三引擎主控",
-                badge = if (activeCount > 0) "$activeCount / 3 守护中" else "全部休眠"
+                title = "主要功能",
+                badge = if (activeCount > 0) "$activeCount / 3 运行中" else "全部关闭"
             )
         }
 
@@ -124,7 +133,7 @@ fun DashboardScreen(
                     subtitle = if (config.masterEnabled) {
                         "${config.enabledSearchNodeCount}/7 节点启用"
                     } else {
-                        "净化通道已暂停"
+                        "已关闭"
                     },
                     checked = config.masterEnabled,
                     icon = AppIcons.ShieldClean,
@@ -146,7 +155,7 @@ fun DashboardScreen(
                             if (!config.commentShowLiveBtn && !config.commentShowVideoBtn) append("仅长按面板")
                         }
                     } else {
-                        "评论保存已暂停"
+                        "已关闭"
                     },
                     checked = config.commentSaveEnabled,
                     icon = AppIcons.LivePhotoMark,
@@ -161,7 +170,7 @@ fun DashboardScreen(
             }
         }
 
-        // 第 3 大引擎主控形变开关卡片：防套娃内存护卫
+        // 第 3 大引擎主控形变开关卡片：内存优化
         item(key = "dash_leak_guard_master", contentType = "wide_master") {
             LeakGuardMasterControlCard(
                 config = config,
@@ -173,8 +182,8 @@ fun DashboardScreen(
         // 3. Java 堆水位实时监控卡片
         item(key = "dash_heap_header", contentType = "header") {
             ExpressiveSectionHeader(
-                title = "防套娃内存护卫实时遥测",
-                badge = if (snapshot.javaHeapMaxMb > 0) "${snapshot.javaHeapUsedMb}/${snapshot.javaHeapMaxMb} MB" else "待机侦测"
+                title = "内存占用",
+                badge = if (snapshot.javaHeapMaxMb > 0) "${snapshot.javaHeapUsedMb}/${snapshot.javaHeapMaxMb} MB" else "等待数据"
             )
         }
 
@@ -182,6 +191,30 @@ fun DashboardScreen(
             JavaHeapMonitorCard(
                 config = config,
                 snapshot = snapshot
+            )
+        }
+
+        // 3.5 Root 辅助清理卡片（v6.8.0）
+        item(key = "dash_root_header", contentType = "header") {
+            ExpressiveSectionHeader(
+                title = "Root 辅助清理",
+                badge = when {
+                    !rootTelemetry.checked -> "检测中"
+                    rootTelemetry.rootGranted -> "Root 已授权"
+                    else -> "未授权"
+                }
+            )
+        }
+
+        item(key = "dash_root_card", contentType = "root_assist") {
+            RootAssistControlCard(
+                enabled = config.rootAssistEnabled,
+                telemetry = rootTelemetry,
+                isBusy = isRootBusy,
+                onToggleEnabled = onToggleRootAssist,
+                onDeepTrim = onRootDeepTrim,
+                onFixBridge = onRootFixBridge,
+                onRestartDouyin = onRootRestartDouyin
             )
         }
 
@@ -211,7 +244,7 @@ fun DashboardScreen(
                 BentoMetricCard(
                     label = "拦截后台预取",
                     value = snapshot.blockedPrefetches,
-                    caption = "省电防偷跑热词",
+                    caption = "拦截后台热词预加载",
                     icon = Icons.Rounded.Bolt,
                     accentColor = semantic.info,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -313,7 +346,7 @@ private fun DashboardHeroCard(
         !anyEngineEnabled -> {
             badgeBg = MaterialTheme.colorScheme.surfaceContainerHighest
             badgeFg = MaterialTheme.colorScheme.onSurfaceVariant
-            headlineText = "模块三引擎已暂停"
+            headlineText = "所有功能已关闭"
             statusBadgeText = "已休眠"
         }
         snapshot.errorCount > 0 && !snapshot.isConnected -> {
@@ -325,7 +358,7 @@ private fun DashboardHeroCard(
         snapshot.isConnected -> {
             badgeBg = MaterialTheme.colorScheme.primaryContainer
             badgeFg = MaterialTheme.colorScheme.onPrimaryContainer
-            headlineText = "已接管抖音三引擎"
+            headlineText = "模块已生效"
             statusBadgeText = "${snapshot.hookedNodeCount}/${snapshot.totalNodeCount} 节点就绪"
         }
         else -> {
@@ -442,7 +475,7 @@ private fun DashboardHeroCard(
                     )
                     Text(
                         text = if (isSyncing) {
-                            "正在与本地桥梁仓库同步最新状态与遥测..."
+                            "正在同步最新状态..."
                         } else {
                             "待机侦听中：打开抖音切页、点击搜索或长按评论图片后即刻回传"
                         },
@@ -492,7 +525,7 @@ private fun DashboardHeroCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "3. 点一次搜索框、评论图片或进出详情页，点击右下角同步查看遥测",
+                            text = "3. 点一次搜索框、评论图片或进出详情页，点击右下角刷新查看数据",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -592,7 +625,7 @@ private fun DualEngineControlCard(
 }
 
 /**
- * 第 3 大引擎主控形变卡片：防套娃内存护卫（LeakGuard）
+ * 第 3 大引擎主控形变卡片：内存优化
  */
 @Composable
 private fun LeakGuardMasterControlCard(
@@ -616,14 +649,14 @@ private fun LeakGuardMasterControlCard(
     val statusText = if (checked) {
         val stackPart = if (config.trimStackEnabled) "限深 ${config.maxNestedStackDepth} 层" else "不裁栈"
         val trimPart = if (config.heapAutoTrimEnabled) {
-            "${config.heapWarnThresholdMb}/${config.heapCriticalThresholdMb}M 放水"
+            "${config.heapWarnThresholdMb}/${config.heapCriticalThresholdMb}M 自动清理"
         } else {
-            "手动放水"
+            "手动清理"
         }
         val miniPart = if (config.blockMiniAppPreload) "断小程序预热" else "放行预热"
         "$miniPart · $stackPart · $trimPart"
     } else {
-        "防套娃内存护卫已暂停"
+        "内存优化已关闭"
     }
 
     BentoInteractiveCard(
@@ -659,7 +692,7 @@ private fun LeakGuardMasterControlCard(
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "防套娃内存护卫",
+                    text = "内存优化",
                     style = MaterialTheme.typography.titleMediumEmphasized,
                     color = content,
                     maxLines = 1,
@@ -680,7 +713,7 @@ private fun LeakGuardMasterControlCard(
                     color = if (checked) content.copy(alpha = 0.10f) else MaterialTheme.colorScheme.surfaceContainerHigh
                 ) {
                     Text(
-                        text = "护卫阈值调校 →",
+                        text = "内存设置 →",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (checked) content else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -740,10 +773,10 @@ private fun JavaHeapMonitorCard(
         else -> semantic.successContainer
     }
     val statusLabel = when {
-        !hasHeapData -> "待机侦测"
-        isCritical -> "高压警戒"
-        isWarn -> "接近阈值"
-        else -> "水位健康"
+        !hasHeapData -> "等待数据"
+        isCritical -> "内存偏高"
+        isWarn -> "接近上限"
+        else -> "正常"
     }
 
     Surface(
@@ -768,14 +801,14 @@ private fun JavaHeapMonitorCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "宿主 Java 堆水位",
+                        text = "Java 内存占用",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "警戒 ${config.heapWarnThresholdMb} MB · 高压 ${config.heapCriticalThresholdMb} MB",
+                        text = "轻度清理 ${config.heapWarnThresholdMb} MB · 深度清理 ${config.heapCriticalThresholdMb} MB",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -838,7 +871,7 @@ private fun JavaHeapMonitorCard(
             ) {
                 HeapTelemetryMiniChip(
                     icon = Icons.Rounded.Layers,
-                    label = "套娃栈深",
+                    label = "页面层数",
                     value = "${snapshot.nestedStackDepth}/${config.maxNestedStackDepth}",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f)
@@ -859,7 +892,7 @@ private fun JavaHeapMonitorCard(
                 )
                 HeapTelemetryMiniChip(
                     icon = Icons.Rounded.WaterDrop,
-                    label = "累计放水",
+                    label = "已释放",
                     value = "${snapshot.totalHeapFreedMb}M",
                     tint = semantic.success,
                     modifier = Modifier.weight(1f)
@@ -871,14 +904,14 @@ private fun JavaHeapMonitorCard(
             ) {
                 HeapTelemetryMiniChip(
                     icon = Icons.Rounded.RocketLaunch,
-                    label = "拦遥测/AI/广告",
+                    label = "拦截后台任务",
                     value = "${snapshot.perfTasksBlocked}次",
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(1f)
                 )
                 HeapTelemetryMiniChip(
                     icon = Icons.Rounded.CleaningServices,
-                    label = "剥离僵尸View",
+                    label = "已清理视图",
                     value = "${snapshot.viewsStripped}个",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f)
@@ -1036,6 +1069,148 @@ private fun ContextDetailBlock(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun RootAssistControlCard(
+    enabled: Boolean,
+    telemetry: RootTelemetrySnapshot,
+    isBusy: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onDeepTrim: () -> Unit,
+    onFixBridge: () -> Unit,
+    onRestartDouyin: () -> Unit
+) {
+    val semantic = DyThemeTokens.semantic
+    BentoInteractiveCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "切后台自动清理",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (telemetry.rootGranted) {
+                            "内核 ${telemetry.kernelVersion.ifBlank { "Linux" }} · 仅在本应用内调用 Root，不干扰抖音"
+                        } else if (telemetry.checked) {
+                            "未检测到 Root 授权，请在 Magisk / KernelSU 放行 DySearchClean"
+                        } else {
+                            "正在检测 Root 权限与内存信息..."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                ExpressiveSwitch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled
+                )
+            }
+
+            if (telemetry.rootGranted) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (telemetry.douyinPid > 0) {
+                            Text(
+                                text = "抖音主进程 PID ${telemetry.douyinPid} · 真实 PSS ${telemetry.pssMb} MB",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = semantic.success
+                            )
+                            Text(
+                                text = "物理脏页 ${telemetry.privateDirtyMb} MB · ZRAM ${telemetry.swapPssMb} MB · Java ${telemetry.javaHeapMb} MB · Native ${telemetry.nativeHeapMb} MB",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "视图 Views ${telemetry.viewsCount} · 页面 Activities ${telemetry.activitiesCount} · 后台子进程 ${telemetry.auxProcessCount} 个 (${telemetry.auxProcessPssMb} MB)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Text(
+                                text = "抖音当前未运行（打开抖音后下拉刷新即可查看内存信息）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (telemetry.lastActionSummary.isNotBlank()) {
+                            Text(
+                                text = "最近执行：${telemetry.lastActionSummary}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onDeepTrim,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1.3f)
+                ) {
+                    Text(
+                        text = if (isBusy) "执行中..." else "立即清理内存",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onFixBridge,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "放行桥接",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRestartDouyin,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "重启抖音",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }

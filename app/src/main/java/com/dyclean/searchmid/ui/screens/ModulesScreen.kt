@@ -137,7 +137,7 @@ fun ModulesScreen(
             ),
             ConnectedSegmentOption(
                 value = ModulesSubTab.LEAK_GUARD,
-                label = "内存护卫",
+                label = "内存优化",
                 icon = Icons.Rounded.Memory,
                 testTag = "seg_tab_leak_guard"
             )
@@ -249,7 +249,7 @@ private fun SearchCleanModulesList(
         item(key = "fallback_nodes_header", contentType = "header") {
             Spacer(modifier = Modifier.height(14.dp))
             ExpressiveSectionHeader(
-                title = "兜底与防偷跑节点",
+                title = "其他过滤项",
                 badge = "${fallbackNodes.items.count { it.enabled }} / ${fallbackNodes.items.size} 开启"
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -1047,7 +1047,7 @@ private fun CommentIconTuningCard(
 }
 
 // ---------------------------------------------------------------------------
-// 3. 防套娃内存护卫（LeakGuard）模块：分段开关组 + 栈深度 + 双水位联动滑块
+// 3. 内存优化模块：分段开关组 + 栈深度 + 双水位联动滑块
 // ---------------------------------------------------------------------------
 @Composable
 private fun LeakGuardModulesList(
@@ -1081,8 +1081,8 @@ private fun LeakGuardModulesList(
     ) {
         item(key = "leak_switches_header", contentType = "header") {
             ExpressiveSectionHeader(
-                title = "防套娃内存护卫策略",
-                badge = if (config.leakGuardEnabled) "护卫运行中" else "已休眠"
+                title = "内存优化策略",
+                badge = if (config.leakGuardEnabled) "运行中" else "已关闭"
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
@@ -1091,8 +1091,8 @@ private fun LeakGuardModulesList(
             ExpressiveSegmentedSwitchItem(
                 index = 0,
                 count = 4,
-                title = "启用防套娃内存护卫",
-                subtitle = "主进程低开销守护：拦截小程序预热、自动回收多层套娃栈与超水位放水",
+                title = "启用内存优化",
+                subtitle = "拦截小程序预热，自动清理离屏页面、旧页面堆叠与超限内存",
                 checked = config.leakGuardEnabled,
                 leadingIcon = Icons.Rounded.Memory,
                 leadingTint = MaterialTheme.colorScheme.primary,
@@ -1120,8 +1120,8 @@ private fun LeakGuardModulesList(
             ExpressiveSegmentedSwitchItem(
                 index = 2,
                 count = 4,
-                title = "搜索 / 详情套娃栈自动裁剪",
-                subtitle = "限制搜索结果、视频详情与图文流无限套娃深栈，绝不误杀首页与设置页",
+                title = "二级页面自动限制层数",
+                subtitle = "限制搜索结果、视频详情与图文流多层页面堆叠，绝不误杀首页与设置页",
                 checked = config.trimStackEnabled,
                 enabled = config.leakGuardEnabled,
                 leadingIcon = Icons.Rounded.Layers,
@@ -1135,8 +1135,8 @@ private fun LeakGuardModulesList(
             ExpressiveSegmentedSwitchItem(
                 index = 3,
                 count = 4,
-                title = "Java 堆水位自动放水阀",
-                subtitle = "到达警戒或高压水位时自动清理全通道图片/View 缓存并归还 Native 物理页",
+                title = "Java 内存自动清理",
+                subtitle = "达到阈值时自动清理图片和视图缓存并释放闲置内存",
                 checked = config.heapAutoTrimEnabled,
                 enabled = config.leakGuardEnabled,
                 leadingIcon = Icons.Rounded.WaterDrop,
@@ -1160,7 +1160,7 @@ private fun LeakGuardModulesList(
             ExpressiveSegmentedSwitchItem(
                 index = 0,
                 count = 4,
-                title = "僵尸页 View 树剥离 & 退后台深度放水",
+                title = "离屏视图与退后台清理",
                 subtitle = "二级页销毁后主动拆解离屏 View/Drawable/RecyclerView 并于退后台归还 Native 堆",
                 checked = config.stripDestroyedViews,
                 enabled = config.leakGuardEnabled,
@@ -1175,7 +1175,7 @@ private fun LeakGuardModulesList(
             ExpressiveSegmentedSwitchItem(
                 index = 1,
                 count = 4,
-                title = "屏蔽遥测监控 & 静音 ALog 写盘",
+                title = "拦截统计上报与日志写入",
                 subtitle = "拦截 Raphael/Scalpel/Runnable/CPU 监控并静音低级原生日志（保登录与设备ID）",
                 checked = config.disableTelemetryMonitors,
                 enabled = config.leakGuardEnabled,
@@ -1191,7 +1191,7 @@ private fun LeakGuardModulesList(
                 index = 2,
                 count = 4,
                 title = "禁用 Pitaya 端智能 & 冷启重预载",
-                subtitle = "阻止后台加载端智能 AI 引擎、冷启偷载 33MB 特效库及多闪跨端预载",
+                subtitle = "阻止后台预加载 AI 模块、33MB 特效库及跨端组件",
                 checked = config.disablePitayaAndHeavyPreload,
                 enabled = config.leakGuardEnabled,
                 leadingIcon = Icons.Rounded.RocketLaunch,
@@ -1220,7 +1220,7 @@ private fun LeakGuardModulesList(
         item(key = "leak_depth_header", contentType = "header") {
             Spacer(modifier = Modifier.height(14.dp))
             ExpressiveSectionHeader(
-                title = "套娃栈保留深度",
+                title = "二级页面保留层数",
                 badge = "最多 ${config.maxNestedStackDepth} 层"
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -1248,7 +1248,7 @@ private fun LeakGuardModulesList(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "最大套娃保留层数",
+                            text = "最多保留层数",
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.weight(1f)
                         )
@@ -1268,7 +1268,7 @@ private fun LeakGuardModulesList(
                         compact = true
                     )
                     Text(
-                        text = "连续点击视频→搜索→详情超过 ${config.maxNestedStackDepth} 层时，自动 finish() 最早且不在前台的旧套娃页释放 View 树。",
+                        text = "连续打开多层二级页面超过 ${config.maxNestedStackDepth} 层时，自动关闭最早的后台旧页面以释放内存。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1280,7 +1280,7 @@ private fun LeakGuardModulesList(
         // Java 堆放水阈值双滑块（联动保证 critical >= warn + 40）
         item(key = "leak_threshold_header", contentType = "header") {
             ExpressiveSectionHeader(
-                title = "Java 堆水位自动放水阈值",
+                title = "自动清理阈值",
                 badge = "高压 ≥ 警戒 + 40MB"
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -1345,7 +1345,7 @@ private fun LeakGuardModulesList(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "宿主运行遥测详情（含手动放水入口说明）",
+                            text = "运行统计",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1360,9 +1360,9 @@ private fun LeakGuardModulesList(
                             "暂未上报"
                         }
                         Text(
-                            text = "Java 堆：$heapStr · 当前套娃栈：${snapshot.nestedStackDepth} 层\n" +
+                            text = "Java 堆：$heapStr · 当前页面层数：${snapshot.nestedStackDepth} 层\n" +
                                 "拦预热：${snapshot.miniAppPreloadsBlocked} 次 · 裁剪旧页：${snapshot.activitiesTrimmed} 页\n" +
-                                "放水次数：${snapshot.heapTrimCount} 次 · 最近释放：${snapshot.lastHeapFreedMb} MB · 累计释放：${snapshot.totalHeapFreedMb} MB",
+                                "清理次数：${snapshot.heapTrimCount} 次 · 最近释放：${snapshot.lastHeapFreedMb} MB · 累计释放：${snapshot.totalHeapFreedMb} MB",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
@@ -1371,7 +1371,7 @@ private fun LeakGuardModulesList(
                         )
                     }
                     Text(
-                        text = "提示：如需在抖音进程内立刻执行手动清缓存放水，可前往抖音「设置 → 通用设置 → DySearchClean → 当前内存水位」点击「立即放水」。",
+                        text = "提示：如需手动清理，可在抖音「设置 → 通用设置 → DySearchClean → 内存占用」点击「立即清理」。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1487,7 +1487,7 @@ private fun HeapThresholdTuningCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            // 滑块 1：警戒放水线 (240..560 MB)
+            // 滑块 1：轻度清理阈值 (240..560 MB)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1501,7 +1501,7 @@ private fun HeapThresholdTuningCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "警戒放水线（240~560 MB）",
+                        text = "轻度清理阈值（240~560 MB）",
                         style = MaterialTheme.typography.titleSmall,
                         modifier = Modifier.weight(1f)
                     )
@@ -1557,7 +1557,7 @@ private fun HeapThresholdTuningCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "高压放水线（320~680 MB）",
+                        text = "深度清理阈值（320~680 MB）",
                         style = MaterialTheme.typography.titleSmall,
                         modifier = Modifier.weight(1f)
                     )
@@ -1568,7 +1568,7 @@ private fun HeapThresholdTuningCard(
                     )
                 }
                 Text(
-                    text = "达此线全清内存缓存、高强度 TrimMemory 并额外回收最老 1 层套娃页",
+                    text = "达此线全清内存缓存、高强度 TrimMemory 并额外回收最早的 1 个旧页面",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1612,7 +1612,7 @@ private fun HeapThresholdTuningCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("恢复默认护卫阈值", style = MaterialTheme.typography.labelMedium)
+                    Text("恢复默认阈值", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

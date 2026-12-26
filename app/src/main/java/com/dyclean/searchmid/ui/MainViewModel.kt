@@ -13,6 +13,8 @@ import com.dyclean.searchmid.model.ModuleConfig
 import com.dyclean.searchmid.model.RuntimeSnapshot
 import com.dyclean.searchmid.model.ThemePalette
 import com.dyclean.searchmid.provider.ModuleRepository
+import com.dyclean.searchmid.root.RootAssistEngine
+import com.dyclean.searchmid.root.RootTelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,14 +55,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rawConfig = cfg
             rawSnapshot = snap
             rawLogs = logs
+            val prevRoot = _uiState.value.rootTelemetry
+            val prevBusy = _uiState.value.isRootActionRunning
             val mapped = buildMainUiState(
                 cfg = cfg,
                 snap = snap,
                 logs = logs,
                 selectedFilter = _uiState.value.selectedLogFilter,
                 isSyncing = showIndicator
+            ).copy(
+                rootTelemetry = prevRoot,
+                isRootActionRunning = prevBusy
             )
             _uiState.value = mapped
+            val freshRoot = RootAssistEngine.probeTelemetry()
+            _uiState.update { it.copy(rootTelemetry = freshRoot) }
             if (showIndicator) {
                 delay(420L)
                 _uiState.update { it.copy(isSyncing = false) }
@@ -164,6 +173,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshRootTelemetry() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRootActionRunning = true) }
+            val snap = RootAssistEngine.probeTelemetry()
+            _uiState.update { it.copy(rootTelemetry = snap, isRootActionRunning = false) }
+        }
+    }
+
+    fun runRootDeepTrim(onFinished: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRootActionRunning = true) }
+            val outcome = RootAssistEngine.executeAssistTrim(ctx, reason = "手动触发", bypassCooldown = true)
+            val snap = RootAssistEngine.probeTelemetry()
+            _uiState.update { it.copy(rootTelemetry = snap, isRootActionRunning = false) }
+            refreshAll(showIndicator = false)
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onFinished(outcome.message)
+            }
+        }
+    }
+
+    fun fixSystemBridgeWhitelist(onFinished: (Boolean) -> Unit = {}) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRootActionRunning = true) }
+            val ok = RootAssistEngine.whitelistBridgeForSystem(ctx)
+            val snap = RootAssistEngine.probeTelemetry()
+            _uiState.update { it.copy(rootTelemetry = snap, isRootActionRunning = false) }
+            refreshAll(showIndicator = false)
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onFinished(ok)
+            }
+        }
+    }
+
+    fun restartDouyinViaRoot(onFinished: (Boolean) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRootActionRunning = true) }
+            val ok = RootAssistEngine.restartDouyin()
+            delay(1200L)
+            val snap = RootAssistEngine.probeTelemetry()
+            _uiState.update { it.copy(rootTelemetry = snap, isRootActionRunning = false) }
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onFinished(ok)
+            }
+        }
+    }
+
     fun resetAllDefaults() {
         updateConfig { ModuleConfig() }
     }
@@ -201,7 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val logs = rawLogs
         val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
         return buildString {
-            appendLine("=== DySearchClean · 三合一引擎诊断报告 ===")
+            appendLine("=== DySearchClean 运行报告 ===")
             if (snap.lastHeartbeat > 0L) {
                 appendLine("目标抖音: ${snap.hostPackage} ${snap.hostVersionName} (${snap.hostVersionCode})")
                 appendLine("定位方式: ${snap.resolveSource}")
@@ -210,10 +268,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "实况保存=${snap.mediaSaveHits} | 报错=${snap.errorCount}"
                 )
                 appendLine(
-                    "内存护卫: Java堆=${snap.javaHeapUsedMb}/${snap.javaHeapMaxMb}MB | " +
-                        "套娃栈=${snap.nestedStackDepth}层 | 拦预热=${snap.miniAppPreloadsBlocked} | " +
-                        "拦遥测/AI/广告=${snap.perfTasksBlocked} | 剥离僵尸View=${snap.viewsStripped} | " +
-                        "裁页=${snap.activitiesTrimmed} | 放水=${snap.heapTrimCount}次(累计${snap.totalHeapFreedMb}MB)"
+                    "内存优化: Java堆=${snap.javaHeapUsedMb}/${snap.javaHeapMaxMb}MB | " +
+                        "页面层数=${snap.nestedStackDepth}层 | 拦预热=${snap.miniAppPreloadsBlocked} | " +
+                        "拦截后台任务=${snap.perfTasksBlocked} | 已清理视图=${snap.viewsStripped} | " +
+                        "裁页=${snap.activitiesTrimmed} | 清理=${snap.heapTrimCount}次(累计${snap.totalHeapFreedMb}MB)"
                 )
                 if (snap.lastContainer.isNotBlank()) {
                     appendLine("最近搜索页: ${snap.lastContainer} | 原卡片=${snap.lastOriginalCards}")
@@ -225,11 +283,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine("状态: 暂未收到抖音启动上报（请确认已在 LSPosed / LSPatch 中勾选本模块并重启抖音）")
             }
             appendLine(
-                "引擎开关: 搜索净化=${if (cfg.masterEnabled) "开" else "关"} | " +
+                "功能开关: 搜索净化=${if (cfg.masterEnabled) "开" else "关"} | " +
                     "实况保存=${if (cfg.commentSaveEnabled) "开" else "关"}(实况=${cfg.commentShowLiveBtn}, 视频=${cfg.commentShowVideoBtn}, " +
                     "尺寸=${cfg.commentIconSizeDp}dp, 偏移=${cfg.commentIconOffsetDp}dp) | " +
-                    "内存护卫=${if (cfg.leakGuardEnabled) "开" else "关"}(断预热=${cfg.blockMiniAppPreload}, " +
-                    "限深=${cfg.maxNestedStackDepth}层, 放水=${cfg.heapWarnThresholdMb}/${cfg.heapCriticalThresholdMb}MB)"
+                    "内存优化=${if (cfg.leakGuardEnabled) "开" else "关"}(断预热=${cfg.blockMiniAppPreload}, " +
+                    "限深=${cfg.maxNestedStackDepth}层, 清理=${cfg.heapWarnThresholdMb}/${cfg.heapCriticalThresholdMb}MB)"
             )
             appendLine("--- 搜索净化 7 节点状态 ---")
             HookNodeId.entries.forEach { id ->

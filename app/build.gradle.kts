@@ -11,8 +11,8 @@ android {
         applicationId = "com.dyclean.searchmid"
         minSdk = 26
         targetSdk = 36
-        versionCode = 33
-        versionName = "6.2.0"
+        versionCode = 47
+        versionName = "7.0.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -49,6 +49,7 @@ android {
             initWith(getByName("release"))
             isMinifyEnabled = false
             isShrinkResources = false
+            isCrunchPngs = false
             isDebuggable = false
             matchingFallbacks += listOf("release")
         }

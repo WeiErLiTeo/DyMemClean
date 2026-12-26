@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <elf.h>
 #include <link.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -16,7 +17,7 @@
 #define PM_FILE_BIT      (1ULL << 61)
 #define MIN_ADVISE_LEN   16384ULL
 #define PM_BUF_COUNT     1024
-#define FILE_CMP_BUF_SZ   65536ULL
+#define FILE_CMP_BUF_SZ   16384ULL
 #define FILE_CMP_DYN_SZ   (512ULL * 1024ULL)
 #define FADV_WILLNEED_VAL 3
 #define FADV_DONTNEED_VAL 4
@@ -71,6 +72,8 @@ static pthread_once_t g_alloc_once = PTHREAD_ONCE_INIT;
 static mallopt_fn g_mallopt = NULL;
 static malloc_trim_fn g_malloc_trim = NULL;
 static posix_fadvise_fn g_fadvise = NULL;
+static android_dlopen_ext_fn g_android_dlopen_ext = NULL;
+static volatile int64_t g_dlopen_blocked_cnt = 0;
 
 static pthread_mutex_t g_bh_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_bh_syms_loaded = 0;
@@ -88,50 +91,180 @@ static bytehook_stub_t g_bh_fadvise_stub = NULL;
 static bytehook_stub_t g_bh_dlopen_stub = NULL;
 static bytehook_stub_t g_bh_dlopen_ext_stub = NULL;
 
-struct find_lib_ctx {
-    const char* needle;
-    char* out;
-    size_t out_sz;
-    int found;
+#define VDEX_CACHE_SLOTS 8
+#define VDEX_MAX_DIRTY_PAGES 256
+
+struct vdex_dirty_entry {
+    uint64_t start;
+    uint64_t end;
+    uint64_t vma_offset;
+    uint64_t dirty_kb;
+    uint32_t dirty_cnt;
+    uint32_t skip_only;
+    uint32_t valid;
+    uint64_t dirty_pages[VDEX_MAX_DIRTY_PAGES];
 };
 
-static int dl_find_cb(struct dl_phdr_info* info, size_t size, void* data) {
+static pthread_mutex_t g_vdex_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct vdex_dirty_entry g_vdex_cache[VDEX_CACHE_SLOTS];
+static int g_vdex_cache_next = 0;
+
+static void vdex_cache_save(
+    uint64_t start,
+    uint64_t end,
+    uint64_t vma_offset,
+    uint64_t dirty_kb,
+    const uint64_t* dirty_pages,
+    uint32_t dirty_cnt,
+    uint32_t skip_only
+) {
+    if (!skip_only && dirty_cnt > VDEX_MAX_DIRTY_PAGES) return;
+    pthread_mutex_lock(&g_vdex_cache_mutex);
+    int slot = -1;
+    for (int i = 0; i < VDEX_CACHE_SLOTS; i++) {
+        if (g_vdex_cache[i].valid &&
+            g_vdex_cache[i].start == start &&
+            g_vdex_cache[i].end == end &&
+            g_vdex_cache[i].vma_offset == vma_offset) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < VDEX_CACHE_SLOTS; i++) {
+            if (!g_vdex_cache[i].valid) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        slot = g_vdex_cache_next;
+        g_vdex_cache_next = (g_vdex_cache_next + 1) % VDEX_CACHE_SLOTS;
+    }
+    g_vdex_cache[slot].start = start;
+    g_vdex_cache[slot].end = end;
+    g_vdex_cache[slot].vma_offset = vma_offset;
+    g_vdex_cache[slot].dirty_kb = dirty_kb;
+    g_vdex_cache[slot].skip_only = skip_only;
+    g_vdex_cache[slot].dirty_cnt = skip_only ? 0U : dirty_cnt;
+    if (!skip_only && dirty_cnt > 0 && dirty_pages != NULL) {
+        memcpy(g_vdex_cache[slot].dirty_pages, dirty_pages, dirty_cnt * sizeof(uint64_t));
+    }
+    g_vdex_cache[slot].valid = 1;
+    pthread_mutex_unlock(&g_vdex_cache_mutex);
+}
+
+
+
+static uint32_t gnu_hash_str(const char* name) {
+    uint32_t h = 5381U;
+    for (const unsigned char* s = (const unsigned char*)name; *s; s++) {
+        h = (h << 5) + h + *s;
+    }
+    return h;
+}
+
+static uintptr_t elf_fix_dyn_ptr(uintptr_t base, uintptr_t ptr) {
+    if (ptr == 0) return 0;
+    return (ptr < base) ? (base + ptr) : ptr;
+}
+
+struct elf_sym_ctx {
+    const char* lib_needle;
+    const char* sym_name;
+    void* result;
+};
+
+static int elf_dlsym_cb(struct dl_phdr_info* info, size_t size, void* data) {
     (void)size;
-    struct find_lib_ctx* ctx = (struct find_lib_ctx*)data;
+    struct elf_sym_ctx* ctx = (struct elf_sym_ctx*)data;
     if (!info || !info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
-    if (strstr(info->dlpi_name, ctx->needle) != NULL) {
-        strncpy(ctx->out, info->dlpi_name, ctx->out_sz - 1);
-        ctx->out[ctx->out_sz - 1] = '\0';
-        ctx->found = 1;
-        return 1;
+    if (strstr(info->dlpi_name, ctx->lib_needle) == NULL) return 0;
+
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+    const Elf64_Dyn* dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const Elf64_Dyn*)(base + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    const Elf64_Sym* symtab = NULL;
+    const char* strtab = NULL;
+    const uint32_t* sysv_hash = NULL;
+    const uint32_t* gnu_hash = NULL;
+
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_SYMTAB) {
+            symtab = (const Elf64_Sym*)elf_fix_dyn_ptr(base, (uintptr_t)d->d_un.d_ptr);
+        } else if (d->d_tag == DT_STRTAB) {
+            strtab = (const char*)elf_fix_dyn_ptr(base, (uintptr_t)d->d_un.d_ptr);
+        } else if (d->d_tag == DT_HASH) {
+            sysv_hash = (const uint32_t*)elf_fix_dyn_ptr(base, (uintptr_t)d->d_un.d_ptr);
+        } else if (d->d_tag == DT_GNU_HASH) {
+            gnu_hash = (const uint32_t*)elf_fix_dyn_ptr(base, (uintptr_t)d->d_un.d_ptr);
+        }
+    }
+    if (!symtab || !strtab) return 0;
+
+    if (gnu_hash) {
+        uint32_t nbuckets = gnu_hash[0];
+        uint32_t symoffset = gnu_hash[1];
+        uint32_t bloom_size = gnu_hash[2];
+        const uint64_t* bloom = (const uint64_t*)(gnu_hash + 4);
+        const uint32_t* buckets = (const uint32_t*)(bloom + bloom_size);
+        const uint32_t* chain = buckets + nbuckets;
+        if (nbuckets > 0) {
+            uint32_t h = gnu_hash_str(ctx->sym_name);
+            uint32_t idx = buckets[h % nbuckets];
+            if (idx >= symoffset) {
+                for (;;) {
+                    const Elf64_Sym* s = &symtab[idx];
+                    uint32_t ch = chain[idx - symoffset];
+                    if ((ch | 1U) == (h | 1U)) {
+                        if (s->st_shndx != SHN_UNDEF && s->st_value != 0 &&
+                            strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
+                            ctx->result = (void*)(base + s->st_value);
+                            return 1;
+                        }
+                    }
+                    if (ch & 1U) break;
+                    idx++;
+                }
+            }
+        }
+    }
+
+    if (sysv_hash) {
+        uint32_t nchain = sysv_hash[1];
+        for (uint32_t i = 0; i < nchain; i++) {
+            const Elf64_Sym* s = &symtab[i];
+            if (s->st_shndx != SHN_UNDEF && s->st_value != 0 &&
+                strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
+                ctx->result = (void*)(base + s->st_value);
+                return 1;
+            }
+        }
     }
     return 0;
 }
 
-static int find_loaded_lib_path(const char* needle, char* out, size_t out_sz) {
-    if (!needle || !out || out_sz == 0) return 0;
-    out[0] = '\0';
-    struct find_lib_ctx ctx = { needle, out, out_sz, 0 };
-    dl_iterate_phdr(dl_find_cb, &ctx);
-    return ctx.found;
+static void* elf_dlsym_loaded(const char* lib_needle, const char* sym_name) {
+    if (!lib_needle || !sym_name) return NULL;
+    struct elf_sym_ctx ctx = { lib_needle, sym_name, NULL };
+    dl_iterate_phdr(elf_dlsym_cb, &ctx);
+    return ctx.result;
 }
 
 static int ensure_bytehook_syms_locked(void) {
     if (g_bh_syms_loaded) return 1;
-    char bh_path[512];
-    void* handle = NULL;
-    if (find_loaded_lib_path("libbytehook.so", bh_path, sizeof(bh_path))) {
-        handle = dlopen(bh_path, RTLD_NOLOAD);
-    }
-    if (!handle) {
-        handle = dlopen("libbytehook.so", RTLD_NOLOAD);
-    }
-    if (!handle) return 0;
-
-    bytehook_hook_partial_fn hook_partial = (bytehook_hook_partial_fn)dlsym(handle, "bytehook_hook_partial");
-    bytehook_get_prev_func_fn get_prev = (bytehook_get_prev_func_fn)dlsym(handle, "bytehook_get_prev_func");
-    bytehook_pop_stack_fn pop_stack = (bytehook_pop_stack_fn)dlsym(handle, "bytehook_pop_stack");
-    bytehook_get_mode_fn get_mode = (bytehook_get_mode_fn)dlsym(handle, "bytehook_get_mode");
+    bytehook_hook_partial_fn hook_partial = (bytehook_hook_partial_fn)elf_dlsym_loaded("libbytehook.so", "bytehook_hook_partial");
+    bytehook_get_prev_func_fn get_prev = (bytehook_get_prev_func_fn)elf_dlsym_loaded("libbytehook.so", "bytehook_get_prev_func");
+    bytehook_pop_stack_fn pop_stack = (bytehook_pop_stack_fn)elf_dlsym_loaded("libbytehook.so", "bytehook_pop_stack");
+    bytehook_get_mode_fn get_mode = (bytehook_get_mode_fn)elf_dlsym_loaded("libbytehook.so", "bytehook_get_mode");
     if (!hook_partial || !get_prev || !pop_stack) {
         return 0;
     }
@@ -147,6 +280,7 @@ static void init_alloc_symbols(void) {
     g_mallopt = (mallopt_fn)dlsym(RTLD_DEFAULT, "mallopt");
     g_malloc_trim = (malloc_trim_fn)dlsym(RTLD_DEFAULT, "malloc_trim");
     g_fadvise = (posix_fadvise_fn)dlsym(RTLD_DEFAULT, "posix_fadvise");
+    g_android_dlopen_ext = (android_dlopen_ext_fn)dlsym(RTLD_DEFAULT, "android_dlopen_ext");
 }
 
 static bool host_caller_filter_cb(const char* caller_path_name, void* arg) {
@@ -155,6 +289,8 @@ static bool host_caller_filter_cb(const char* caller_path_name, void* arg) {
     if (strstr(caller_path_name, "libdymemtrim") != NULL ||
         strstr(caller_path_name, "dyclean_libdymemtrim") != NULL ||
         strstr(caller_path_name, "com.dyclean.searchmid") != NULL ||
+        strstr(caller_path_name, "com.example.dyhelper") != NULL ||
+        strstr(caller_path_name, "com.yuexin.panel") != NULL ||
         strstr(caller_path_name, "libc.so") != NULL ||
         strstr(caller_path_name, "libdl.so") != NULL ||
         strstr(caller_path_name, "libart") != NULL ||
@@ -171,20 +307,42 @@ static bool host_caller_filter_cb(const char* caller_path_name, void* arg) {
     return strstr(caller_path_name, "com.ss.android.ugc.aweme") != NULL;
 }
 
+static bool dlopen_caller_filter_cb(const char* caller_path_name, void* arg) {
+    if (!caller_path_name || caller_path_name[0] == '\0') return false;
+    /* 拦截 ART libnativeloader.so（Java System.loadLibrary 实际 android_dlopen_ext 调用方）及宿主包内 .so */
+    if (strstr(caller_path_name, "libnativeloader.so") != NULL) {
+        return true;
+    }
+    return host_caller_filter_cb(caller_path_name, arg);
+}
+
+/*
+ * 严格经过 DT_NEEDED 反向依赖 + DEX 字节码异常处理双重审计的纯叶子库：
+ * - 0 个宿主 .so DT_NEEDED 强依赖，且 Java/C++ 调用点均有完整异常兜底（CATCH_ALL / UnsatisfiedLinkError / C++ dlopen 判空）：
+ *   libbytennllm-jni.so（连带避免加载 1.55MB libbytennllm.so）、libbytenn_plugin_ocl.so、
+ *   libbmf_hydra.so、libmali_gpu_perf_counter.so、libjarvis-experience-metric.so。
+ * - 绝不在此拦截 libjarvis-stacktrace.so / libjarvis-binder.so（DEX <clinit> 与调用方无 try/catch，会抛 ExceptionInInitializerError 崩溃）
+ *   或 liblighten-bitmap-monitor.so（sInitialized 先置 true 再 loadSo，改在 Java 层 Hook LightenBitmapMonitor.init 零崩溃阻断）。
+ * - 绝不拦截 libbytebench.so / libbmf_hydra_lite.so / libbytenn.so / libbytennllm.so（被核心库 DT_NEEDED 强依赖）。
+ */
 static int is_blocked_dlopen_target(const char* filename) {
     if (!filename || filename[0] == '\0') return 0;
     if (strstr(filename, "dyclean") != NULL) return 0;
-    return strstr(filename, "libbytebench.so") != NULL ||
-           strstr(filename, "libbytennllm.so") != NULL ||
+    return strstr(filename, "libbytennllm-jni.so") != NULL ||
            strstr(filename, "libbytennllm_jni.so") != NULL ||
+           strstr(filename, "libbytenn_plugin_ocl.so") != NULL ||
            strstr(filename, "libbmf_hydra.so") != NULL ||
-           strstr(filename, "libbmf_hydra_lite.so") != NULL;
+           strstr(filename, "libmali_gpu_perf_counter.so") != NULL ||
+           strstr(filename, "libjarvis-experience-metric.so") != NULL ||
+           strstr(filename, "libjarvis-trace.so") != NULL ||
+           strstr(filename, "libnative_badger_log.so") != NULL;
 }
 
 static int dyclean_mallopt_proxy(int param, int value) {
     void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_mallopt_proxy) : NULL;
     mallopt_fn orig = prev_ptr ? (mallopt_fn)prev_ptr : g_mallopt;
-    int eff_value = (param == SCUDO_M_DECAY_TIME && value > 0) ? 0 : value;
+    /* 与 nativeConfigureAllocator 保持一致：拦截负值(Scudo 禁用 decay)及 >1s 拉长，封顶在 1s，同时避开 0ms 同步 madvise 掉帧 */
+    int eff_value = (param == SCUDO_M_DECAY_TIME && (value < 0 || value > 1)) ? 1 : value;
     int ret = orig ? orig(param, eff_value) : 0;
     if (!g_bh_mode_manual && g_bh_pop_stack) {
         g_bh_pop_stack(__builtin_return_address(0));
@@ -250,7 +408,9 @@ static int dyclean_fadvise_proxy(int fd, off_t offset, off_t len, int advice) {
 static void* dyclean_dlopen_proxy(const char* filename, int flags) {
     void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_dlopen_proxy) : NULL;
     void* ret = NULL;
-    if (!is_blocked_dlopen_target(filename)) {
+    if (is_blocked_dlopen_target(filename)) {
+        __atomic_fetch_add(&g_dlopen_blocked_cnt, 1, __ATOMIC_RELAXED);
+    } else {
         dlopen_fn orig = prev_ptr ? (dlopen_fn)prev_ptr : dlopen;
         ret = orig(filename, flags);
     }
@@ -263,8 +423,10 @@ static void* dyclean_dlopen_proxy(const char* filename, int flags) {
 static void* dyclean_dlopen_ext_proxy(const char* filename, int flags, const void* extinfo) {
     void* prev_ptr = g_bh_get_prev ? g_bh_get_prev((void*)dyclean_dlopen_ext_proxy) : NULL;
     void* ret = NULL;
-    if (!is_blocked_dlopen_target(filename)) {
-        android_dlopen_ext_fn orig = (android_dlopen_ext_fn)prev_ptr;
+    if (is_blocked_dlopen_target(filename)) {
+        __atomic_fetch_add(&g_dlopen_blocked_cnt, 1, __ATOMIC_RELAXED);
+    } else {
+        android_dlopen_ext_fn orig = prev_ptr ? (android_dlopen_ext_fn)prev_ptr : g_android_dlopen_ext;
         ret = orig ? orig(filename, flags, extinfo) : NULL;
     }
     if (!g_bh_mode_manual && g_bh_pop_stack) {
@@ -273,8 +435,54 @@ static void* dyclean_dlopen_ext_proxy(const char* filename, int flags, const voi
     return ret;
 }
 
+typedef void (*void_fn_t)(void);
+
+static void_fn_t g_wcdb_purge_fn = NULL;
+static void_fn_t g_harfbuzz_purge_fn = NULL;
+static pthread_mutex_t g_purge_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_last_purge_mode = 0;
+
+static int invoke_loaded_void_sym_cached(
+    const char* lib_needle,
+    const char* sym_name,
+    void_fn_t* cache_slot
+) {
+    void_fn_t fn = __atomic_load_n(cache_slot, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (void_fn_t)elf_dlsym_loaded(lib_needle, sym_name);
+        if (fn) {
+            __atomic_store_n(cache_slot, fn, __ATOMIC_RELEASE);
+        }
+    }
+    if (fn) {
+        fn();
+        return 1;
+    }
+    return 0;
+}
+
 /*
- * 调用分配器空页回收（每次先重申 M_DECAY_TIME=0）：
+ * 经 ARM64 反汇编 (craft-anything) 实证 100% 线程安全且空安全的 0 参原生缓存释放函数：
+ * 1) libwcdb2.so: WCDBCorePurgeAllDatabase()
+ *    - 内部通过 __cxa_guard_acquire Meyers 单例 + 红黑树互斥锁遍历空闲 DB 句柄并 purge，空表安全返回。
+ * 2) libtttext_lite.so: ttoffice::tttext::SkShaper::PurgeHarfBuzzCache()
+ *    - 内部通过 __cxa_guard_acquire 单例 + std::mutex 加锁清空 HarfBuzz 排版缓存后解锁，空表安全返回。
+ * 注意：经反汇编实证 libnpth_unwind.so 的 unwindstack::ElfClearCache() 未对缓存指针判空，绝不裸调！
+ * 仅通过 dl_iterate_phdr 解析已加载库（解析成功后原子缓存函数指针，避免重复遍历链接器全局锁），绝不主动 dlopen 未加载 .so。
+ */
+static int purge_host_native_caches_internal(void) {
+    int mask = 0;
+    if (invoke_loaded_void_sym_cached("libwcdb2.so", "WCDBCorePurgeAllDatabase", &g_wcdb_purge_fn)) {
+        mask |= 1;
+    }
+    if (invoke_loaded_void_sym_cached("libtttext_lite.so", "_ZN8ttoffice6tttext8SkShaper18PurgeHarfBuzzCacheEv", &g_harfbuzz_purge_fn)) {
+        mask |= 2;
+    }
+    return mask;
+}
+
+/*
+ * 调用分配器空页回收（非阻塞 trylock 防止并发全堆锁竞争）：
  * 1 = Scudo M_PURGE_ALL (-104)
  * 2 = Scudo M_PURGE (-101)
  * 3 = malloc_trim(0) 兜底
@@ -282,21 +490,26 @@ static void* dyclean_dlopen_ext_proxy(const char* filename, int flags, const voi
  */
 static jlong purge_allocator_internal(void) {
     pthread_once(&g_alloc_once, init_alloc_symbols);
+    if (pthread_mutex_trylock(&g_purge_mutex) != 0) {
+        return (jlong)__atomic_load_n(&g_last_purge_mode, __ATOMIC_RELAXED);
+    }
+    int mode = 0;
     if (g_mallopt) {
-        g_mallopt(SCUDO_M_DECAY_TIME, 0);
-        if (g_mallopt(-104, 0) != 0) {
-            return 1;
-        }
-        if (g_mallopt(-101, 0) != 0) {
-            return 2;
+        /* Android 14+ Bionic (OEM jemalloc & Scudo) 通用全量归还：M_PURGE_ALL(-104) -> M_PURGE(-101) */
+        if (g_mallopt(-104, 0) == 1) {
+            mode = 1;
+        } else if (g_mallopt(-101, 0) == 1) {
+            mode = 2;
         }
     }
-    if (g_malloc_trim) {
+    if (mode == 0 && g_malloc_trim) {
         if (g_malloc_trim(0) != 0) {
-            return 3;
+            mode = 3;
         }
     }
-    return 0;
+    __atomic_store_n(&g_last_purge_mode, mode, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_purge_mutex);
+    return (jlong)mode;
 }
 
 static int has_suffix(const char* s, const char* suffix) {
@@ -325,9 +538,11 @@ static int is_excluded_path(const char* path) {
         strstr(path, "libkeva") != NULL) {
         return 1;
     }
-    /* 保护模块自身、运行时与 hook 框架段（注意绝不能误排除 dyclean_dexback 磁盘替身！） */
+    /* 保护模块自身、受保护第三方插件、运行时与 hook 框架段（注意绝不能误排除 dyclean_dexback 磁盘替身！） */
     if (strstr(path, "dyclean_libdymemtrim") != NULL ||
         strstr(path, "com.dyclean.searchmid") != NULL ||
+        strstr(path, "com.example.dyhelper") != NULL ||
+        strstr(path, "com.yuexin.panel") != NULL ||
         strstr(path, "dymemtrim") != NULL ||
         strstr(path, "lspd") != NULL ||
         strstr(path, "lsposed") != NULL ||
@@ -337,6 +552,11 @@ static int is_excluded_path(const char* path) {
         strstr(path, "shadowhook") != NULL ||
         strstr(path, "bytehook") != NULL ||
         strstr(path, "libbinder") != NULL ||
+        strstr(path, "libhwui") != NULL ||
+        strstr(path, "libskia") != NULL ||
+        strstr(path, "libGLES") != NULL ||
+        strstr(path, "libvulkan") != NULL ||
+        strstr(path, "libandroid_runtime") != NULL ||
         strstr(path, "libmetasec_ml") != NULL ||
         strstr(path, "libbdbadger") != NULL ||
         has_suffix(path, "/libc.so") ||
@@ -354,7 +574,13 @@ static int is_hot_foreground_rxp(const char* path) {
            strstr(path, "libsscronet.so") != NULL ||
            strstr(path, "libbyteVC2dec.so") != NULL ||
            strstr(path, "libByteVC1_dec.so") != NULL ||
-           strstr(path, "libpreload.so") != NULL;
+           strstr(path, "libpreload.so") != NULL ||
+           strstr(path, "libbyteaudio.so") != NULL ||
+           strstr(path, "libaudioeffect.so") != NULL ||
+           strstr(path, "libttmaudioprocess.so") != NULL ||
+           strstr(path, "libaudio_preprocess.so") != NULL ||
+           strstr(path, "libopensles.so") != NULL ||
+           strstr(path, "libaaudio.so") != NULL;
 }
 
 /*
@@ -377,12 +603,10 @@ static int is_target_vma(const char* path, const char* perms, int mode, int* out
     int is_exec = (perms[2] == 'x');
     int is_rw_private = (perms[1] == 'w' && perms[3] == 'p');
 
-    /* 跨包纯净零脏页段（r--p 与零脏页 r-xp，process_vma 严格校验 Private_Dirty == 0 保护 inline hook） */
+    /* 跨包纯净零脏页段（r--p，已彻底豁免受保护第三方插件 com.example.dyhelper / com.yuexin.panel） */
     if (strstr(path, "com.ss.android.ugc.aweme") == NULL) {
         if (is_readonly && perms[3] == 'p') {
             int cross_match = (strstr(path, "com.google.android.webview") != NULL && has_suffix(path, ".apk")) ||
-                              ((strstr(path, "com.example.dyhelper") != NULL || strstr(path, "com.yuexin.panel") != NULL) &&
-                               (has_suffix(path, ".apk") || has_suffix(path, ".vdex") || has_suffix(path, ".odex"))) ||
                               (!is_exec && strstr(path, "/system/fonts/") != NULL &&
                                (has_suffix(path, ".ttf") || has_suffix(path, ".ttc") || has_suffix(path, ".otf")));
             if (cross_match) {
@@ -399,7 +623,10 @@ static int is_target_vma(const char* path, const char* perms, int mode, int* out
 
     if (is_exec) {
         if (!is_readonly || perms[3] != 'p') return 0;
-        if ((mode == 1 || mode == 3) && is_hot_foreground_rxp(path)) return 0;
+        /* mode == 3：前台轻量冷文件页微回收，跳过全部 r-xp 可执行段防止滑动代码缺页抖动；
+         * mode == 1/4：避让播放器/解码/网络/音频热库 r-xp，仅收冷库零脏页 r-xp */
+        if (mode == 3) return 0;
+        if ((mode == 1 || mode == 4) && is_hot_foreground_rxp(path)) return 0;
         int rxp_match = (strstr(path, "/oat/arm64/base.odex") != NULL) ||
                         (strstr(path, "/base.apk") != NULL) ||
                         has_suffix(path, ".so") ||
@@ -445,9 +672,58 @@ static uint64_t flush_clean_run(uint64_t run_start, uint64_t run_len) {
 
 /*
  * mincore + 磁盘原文件 pread/memcmp（不依赖 /proc/self/pagemap，零丢修改数学保证）：
- * 优先使用动态 512 KB 缓冲（失败降级至栈上 64 KB）；
+ * 优先使用动态 512 KB 缓冲（失败降级至栈上 16 KB）；
  * 每个子块先找首个/末个驻留页 [first_res .. last_res]，仅对该跨度做单次 pread 与 posix_fadvise(POSIX_FADV_DONTNEED)。
  */
+static int vdex_cache_fast_trim(
+    uint64_t start,
+    uint64_t end,
+    uint64_t vma_offset,
+    uint64_t dirty_kb,
+    uint64_t page_size,
+    uint64_t* total_dn_bytes,
+    uint64_t* skipped_dirty_pages
+) {
+    uint64_t local_dirty[VDEX_MAX_DIRTY_PAGES];
+    uint32_t local_cnt = 0;
+    uint32_t local_skip_only = 0;
+    int hit = 0;
+    pthread_mutex_lock(&g_vdex_cache_mutex);
+    for (int i = 0; i < VDEX_CACHE_SLOTS; i++) {
+        if (g_vdex_cache[i].valid &&
+            g_vdex_cache[i].start == start &&
+            g_vdex_cache[i].end == end &&
+            g_vdex_cache[i].vma_offset == vma_offset &&
+            g_vdex_cache[i].dirty_kb == dirty_kb) {
+            local_skip_only = g_vdex_cache[i].skip_only;
+            local_cnt = g_vdex_cache[i].dirty_cnt;
+            if (!local_skip_only && local_cnt > 0 && local_cnt <= VDEX_MAX_DIRTY_PAGES) {
+                memcpy(local_dirty, g_vdex_cache[i].dirty_pages, local_cnt * sizeof(uint64_t));
+            }
+            hit = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_vdex_cache_mutex);
+    if (!hit) return 0;
+    if (local_skip_only) return 1;
+
+    uint64_t seg_start = start;
+    for (uint32_t i = 0; i < local_cnt; i++) {
+        uint64_t dirty_vaddr = start + local_dirty[i] * page_size;
+        if (dirty_vaddr >= end) break;
+        if (dirty_vaddr > seg_start) {
+            *total_dn_bytes += flush_clean_run(seg_start, dirty_vaddr - seg_start);
+        }
+        seg_start = dirty_vaddr + page_size;
+    }
+    if (seg_start < end) {
+        *total_dn_bytes += flush_clean_run(seg_start, end - seg_start);
+    }
+    (*skipped_dirty_pages) += local_cnt;
+    return 1;
+}
+
 static void scan_clean_via_mincore_cmp(
     uint64_t start,
     uint64_t len,
@@ -455,7 +731,11 @@ static void scan_clean_via_mincore_cmp(
     const char* path,
     uint64_t page_size,
     uint64_t* total_dn_bytes,
-    uint64_t* skipped_dirty_pages
+    uint64_t* skipped_dirty_pages,
+    uint64_t* dirty_out,
+    uint32_t* dirty_cnt_out,
+    uint32_t dirty_cap,
+    int* scan_ok_out
 ) {
     if (page_size == 0) {
         return;
@@ -568,6 +848,15 @@ static void scan_clean_via_mincore_cmp(
                     }
                     if (got >= need_end) {
                         (*skipped_dirty_pages)++;
+                        if (dirty_out && dirty_cnt_out) {
+                            uint32_t idx = *dirty_cnt_out;
+                            if (idx < dirty_cap) {
+                                dirty_out[idx] = done_pages + sub_off_pg + k;
+                            }
+                            (*dirty_cnt_out) = idx + 1U;
+                        }
+                    } else if (scan_ok_out) {
+                        *scan_ok_out = 0;
                     }
                 }
             }
@@ -586,6 +875,9 @@ static void scan_clean_via_mincore_cmp(
 
     if (run_len > 0) {
         *total_dn_bytes += flush_clean_run(run_start, run_len);
+    }
+    if (scan_ok_out && done_pages < num_pages) {
+        *scan_ok_out = 0;
     }
     if (dyn_buf) free(dyn_buf);
     close(file_fd);
@@ -618,7 +910,8 @@ static void process_vma(
         if (has_dirty_field && private_dirty_kb == 0) {
             *total_dn_bytes += flush_clean_run(start, len);
         } else {
-            (*skipped_dirty_pages) += (private_dirty_kb > 0) ? (private_dirty_kb / (page_size / 1024ULL)) : 1ULL;
+            uint64_t kb_per_page = (page_size >= 1024ULL) ? (page_size / 1024ULL) : 4ULL;
+            (*skipped_dirty_pages) += (private_dirty_kb > 0) ? ((private_dirty_kb + kb_per_page - 1ULL) / kb_per_page) : 1ULL;
         }
         return;
     }
@@ -629,18 +922,47 @@ static void process_vma(
         return;
     }
 
-    /* mode == 3（前台极速零 IO 微收割）：只收零脏页整段，跳过任何 pagemap / mincore / pread IO，确保耗时 < 2ms */
-    if (mode == 3) {
-        return;
+    /* mode == 3（前台轻量零 IO 冷文件页微回收，不含 r-xp）与 mode == 4（前台超线强化，含非热零脏页 r-xp）：
+     * 命中 vdex 脏页索引缓存则 0-IO 绕过脏页整段回收；
+     * 若为宿主 vdex 且脏页 <= 1024KB（<= VDEX_MAX_DIRTY_PAGES=256 页）且尚未建缓存，则允许一次性标定后永久走 0-IO 快速路径 */
+    if (mode == 3 || mode == 4) {
+        if (is_vdex && has_dirty_field && private_dirty_kb > 0) {
+            if (vdex_cache_fast_trim(start, end, vma_offset, private_dirty_kb, page_size, total_dn_bytes, skipped_dirty_pages)) {
+                return;
+            }
+            if (private_dirty_kb > 1024ULL || strstr(path, "com.ss.android.ugc.aweme") == NULL) {
+                return;
+            }
+        } else {
+            return;
+        }
     }
 
     /* 级 2：pagemap 可读时走零 IO 精确位扫描（跨包非宿主路径仅允许零脏页整段回收，避免跨包 IO 比对） */
     if (strstr(path, "com.ss.android.ugc.aweme") == NULL) {
         return;
     }
+    uint64_t dirty_pages_buf[VDEX_MAX_DIRTY_PAGES];
+    uint32_t dirty_pages_cnt = 0;
+    int scan_complete = 1;
     if (pm_fd < 0) {
         /* 级 3：untrusted_app 下 pagemap 被拒时，走 mincore + open/pread/memcmp 零丢数据比对 */
-        scan_clean_via_mincore_cmp(start, len, vma_offset, path, page_size, total_dn_bytes, skipped_dirty_pages);
+        scan_clean_via_mincore_cmp(
+            start, len, vma_offset, path, page_size, total_dn_bytes, skipped_dirty_pages,
+            is_vdex ? dirty_pages_buf : NULL,
+            is_vdex ? &dirty_pages_cnt : NULL,
+            VDEX_MAX_DIRTY_PAGES,
+            is_vdex ? &scan_complete : NULL
+        );
+        if (is_vdex && has_dirty_field) {
+            if (scan_complete &&
+                dirty_pages_cnt <= VDEX_MAX_DIRTY_PAGES &&
+                ((uint64_t)dirty_pages_cnt * (page_size / 1024ULL)) == private_dirty_kb) {
+                vdex_cache_save(start, end, vma_offset, private_dirty_kb, dirty_pages_buf, dirty_pages_cnt, 0U);
+            } else {
+                vdex_cache_save(start, end, vma_offset, private_dirty_kb, NULL, 0U, 1U);
+            }
+        }
         return;
     }
 
@@ -694,6 +1016,12 @@ static void process_vma(
                 }
                 if (present && !is_file) {
                     (*skipped_dirty_pages)++;
+                    if (is_vdex) {
+                        if (dirty_pages_cnt < VDEX_MAX_DIRTY_PAGES) {
+                            dirty_pages_buf[dirty_pages_cnt] = done_pages + i;
+                        }
+                        dirty_pages_cnt++;
+                    }
                 }
             }
         }
@@ -703,6 +1031,14 @@ static void process_vma(
 
     if (run_len > 0) {
         *total_dn_bytes += flush_clean_run(run_start, run_len);
+    }
+    if (is_vdex && has_dirty_field && done_pages == num_pages) {
+        if (dirty_pages_cnt <= VDEX_MAX_DIRTY_PAGES &&
+            ((uint64_t)dirty_pages_cnt * (page_size / 1024ULL)) == private_dirty_kb) {
+            vdex_cache_save(start, end, vma_offset, private_dirty_kb, dirty_pages_buf, dirty_pages_cnt, 0U);
+        } else {
+            vdex_cache_save(start, end, vma_offset, private_dirty_kb, NULL, 0U, 1U);
+        }
     }
 }
 
@@ -763,11 +1099,13 @@ JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallM
 }
 
 /*
- * C 层 ByteHook 拦截非核心重库 dlopen / android_dlopen_ext（libbytebench / libbytennllm / libbmf_hydra*）。
+ * C 层 ByteHook 拦截非核心重库 dlopen / android_dlopen_ext（覆盖 libnativeloader.so 与宿主 .so）：
+ * 阻断 libbytebench / libbytennllm / libbmf_hydra* / libjarvis-experience-metric / libAndroidPitayaProxy。
  */
 JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallDlopenGuard(JNIEnv* env, jclass cls) {
     (void)env;
     (void)cls;
+    pthread_once(&g_alloc_once, init_alloc_symbols);
     pthread_mutex_lock(&g_bh_mutex);
     if (g_bh_dlopen_installed) {
         pthread_mutex_unlock(&g_bh_mutex);
@@ -778,7 +1116,7 @@ JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallD
         return 0;
     }
     g_bh_dlopen_stub = g_bh_hook_partial(
-        host_caller_filter_cb,
+        dlopen_caller_filter_cb,
         NULL,
         NULL,
         "dlopen",
@@ -787,7 +1125,7 @@ JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallD
         NULL
     );
     g_bh_dlopen_ext_stub = g_bh_hook_partial(
-        host_caller_filter_cb,
+        dlopen_caller_filter_cb,
         NULL,
         NULL,
         "android_dlopen_ext",
@@ -799,6 +1137,12 @@ JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeInstallD
     g_bh_dlopen_installed = ok;
     pthread_mutex_unlock(&g_bh_mutex);
     return ok;
+}
+
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeGetDlopenBlockedCount(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jlong)__atomic_load_n(&g_dlopen_blocked_cnt, __ATOMIC_RELAXED);
 }
 
 static uint32_t read_u32_le(const uint8_t* p) {
@@ -814,7 +1158,7 @@ static uint64_t read_u64_le(const uint8_t* p) {
 }
 
 /*
- * 核武器：将进程内只读 (r--p) 匿名 DEX 脏页（含压缩解压的插件与模块 DEX）
+ * 匿名 DEX 磁盘替身映射：将进程内只读 (r--p) 匿名 DEX 脏页（含压缩解压的插件与模块 DEX）
  * 经 5 重安全校验 + Adler32/SHA1 内容寻址物理去重原子落盘到抖音 code_cache/dyclean_dexback/，
  * 再以 mmap(PROT_READ, MAP_PRIVATE | MAP_FIXED) 原子替换为可随时 MADV_DONTNEED 的磁盘文件映射。
  * 返回低 24 位 remapped_kb，bit[24..47] remapped_count。
@@ -849,11 +1193,11 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAn
         uint64_t start;
         uint64_t len;
     };
-    struct dex_vma candidates[64];
+    struct dex_vma candidates[256];
     int cand_cnt = 0;
 
     char line[1024];
-    while (fgets(line, sizeof(line), fp) && cand_cnt < 64) {
+    while (fgets(line, sizeof(line), fp) && cand_cnt < 256) {
         unsigned long long start = 0, end = 0, offset = 0;
         unsigned int dev_maj = 0, dev_min = 0;
         unsigned long long inode = 0;
@@ -868,7 +1212,7 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAn
         if (perms[0] != 'r' || perms[1] != '-' || perms[2] != '-' || perms[3] != 'p') continue;
         if (end <= start) continue;
         uint64_t len = (uint64_t)(end - start);
-        if (len < 1048576ULL || len > 67108864ULL) continue;
+        if (len < 65536ULL || len > 67108864ULL) continue;
         if (((uint64_t)start % page_size) != 0 || (len % page_size) != 0) continue;
 
         const char* p = "";
@@ -892,8 +1236,21 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAn
     for (int i = 0; i < cand_cnt; i++) {
         uint64_t start = candidates[i].start;
         uint64_t len = candidates[i].len;
+        /* 先通过 mincore 校验整段候选 VMA 仍映射在当前进程内，防止 smaps 扫描后并发 munmap 导致解引用 SIGSEGV */
+        size_t npages = (size_t)(len / page_size);
+        uint8_t* mc_vec = (uint8_t*)malloc(npages);
+        if (!mc_vec) continue;
+        int mc_ok = (mincore((void*)(uintptr_t)start, (size_t)len, mc_vec) == 0);
+        free(mc_vec);
+        if (!mc_ok) continue;
+
         const uint8_t* hdr = (const uint8_t*)(uintptr_t)start;
-        if (memcmp(hdr, "dex\n0", 5) != 0 || hdr[7] != '\0') continue;
+        if (memcmp(hdr, "dex\n0", 5) != 0 ||
+            hdr[5] < '0' || hdr[5] > '9' ||
+            hdr[6] < '0' || hdr[6] > '9' ||
+            hdr[7] != '\0') {
+            continue;
+        }
         uint32_t dex_file_sz = read_u32_le(hdr + 0x20);
         if (dex_file_sz < 65536U || (uint64_t)dex_file_sz > len) continue;
 
@@ -912,8 +1269,26 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAn
         );
 
         struct stat st;
-        int ready = (stat(final_path, &st) == 0 && st.st_size == (off_t)len);
-        if (!ready) {
+        int fd = open(final_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint8_t disk_hdr[0x28];
+            size_t hgot = 0;
+            while (hgot < sizeof(disk_hdr)) {
+                ssize_t n = pread(fd, disk_hdr + hgot, sizeof(disk_hdr) - hgot, (off_t)hgot);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                hgot += (size_t)n;
+            }
+            if (fstat(fd, &st) != 0 || st.st_size != (off_t)len ||
+                hgot != sizeof(disk_hdr) || memcmp(disk_hdr, hdr, sizeof(disk_hdr)) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (fd < 0) {
             char tmp_path[768];
             snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_%d_%08x_%d.dex", base_dir, (int)pid, adler, i);
             int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -941,10 +1316,13 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeRemapAn
                 unlink(tmp_path);
                 continue;
             }
+            fd = open(final_path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            if (fstat(fd, &st) != 0 || st.st_size != (off_t)len) {
+                close(fd);
+                continue;
+            }
         }
-
-        int fd = open(final_path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
         void* mapped = mmap((void*)(uintptr_t)start, (size_t)len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
         if (mapped == (void*)(uintptr_t)start) {
             if (g_fadvise) {
@@ -1024,13 +1402,13 @@ JNI_EXPORT jint Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeConfigur
     pthread_once(&g_alloc_once, init_alloc_symbols);
     if (!g_mallopt) return 0;
     jint mask = 0;
-    if (g_mallopt(SCUDO_M_DECAY_TIME, 0) != 0) {
+    /* 保持正常态 M_DECAY_TIME=1 避免前台高频 free() 触发同步 madvise 卡顿，仅探测并激活 M_PURGE 路径 */
+    if (g_mallopt(SCUDO_M_DECAY_TIME, 1) != 0) {
         mask |= 1;
     }
-    if (g_mallopt(SCUDO_M_CACHE_COUNT_MAX, SCUDO_SEC_COUNT_LIMIT) != 0) {
+    if (g_mallopt(-104, 0) == 1) {
         mask |= 2;
-    }
-    if (g_mallopt(SCUDO_M_CACHE_SIZE_MAX, SCUDO_SEC_SIZE_LIMIT) != 0) {
+    } else if (g_mallopt(-101, 0) == 1) {
         mask |= 4;
     }
     return mask;
@@ -1043,10 +1421,26 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativePurgeAl
 }
 
 /*
+ * 前台安全零卡顿原生回收：
+ * 1) 先释放已加载的 WCDB2 SQLite 页缓存与 TTText HarfBuzz 缓存（仅 0 参线程安全/空安全函数）；
+ * 2) 再调用 Bionic/Scudo M_PURGE_ALL -> M_PURGE -> malloc_trim(0) 将空闲页归还内核；
+ * 绝不扫描 pagemap、绝不踢代码页、绝不对匿名页执行 MADV_COLD。
+ * 返回：bit[0..7] = purgeMode (0..3), bit[8..15] = nativeCachesMask (1=WCDB2, 2=HarfBuzz)。
+ */
+JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativePurgeNativeCachesAndAllocator(JNIEnv* env, jclass cls) {
+    (void)env;
+    (void)cls;
+    int cache_mask = purge_host_native_caches_internal();
+    jlong purge_mode = purge_allocator_internal();
+    return (purge_mode & 0xFFLL) | (((jlong)cache_mask & 0xFFLL) << 8);
+}
+
+/*
  * mode == 0：仅分配器空页回收
- * mode == 1：前台假退后台（vdex/r--p + 避让热解码/网络库的零脏页 r-xp + 跨包零脏页）
+ * mode == 1：前台假退后台 / 退后台音频保护（vdex/r--p + 避让热解码/网络/音频库的零脏页 r-xp + 跨包零脏页）
  * mode == 2：真退后台（vdex/r--p + 全包零脏页 r-xp + 跨包零脏页）
- * mode == 3：前台 10s 极速零 IO 纯净冷页微收割（仅收 Private_Dirty==0 整段 + M_PURGE_ALL，耗时 < 2ms）
+ * mode == 3：前台轻量零 IO 纯净冷文件页微回收（vdex/r--p/dyclean_dexback + M_PURGE_ALL，不收 r-xp，避开代码缺页抖动）
+ * mode == 4：前台超线强化无损冷页回收（mode=3 基础上放开非热零脏页 r-xp，仍避让热解码/网络/音频库与双第三方插件）
  */
 JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCleanPagesEx(JNIEnv* env, jclass cls, jint mode) {
     (void)env;
@@ -1062,7 +1456,7 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCle
         return -1;
     }
 
-    int pm_fd = (mode == 3) ? -1 : open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    int pm_fd = (mode == 3 || mode == 4) ? -1 : open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     long ps = sysconf(_SC_PAGESIZE);
     uint64_t page_size = (ps > 0) ? (uint64_t)ps : 4096ULL;
 
@@ -1150,6 +1544,9 @@ JNI_EXPORT jlong Java_com_dyclean_searchmid_hook_ExtremeMemSlimmer_nativeTrimCle
     }
     fclose(fp);
 
+    if (mode == 1 || mode == 2 || mode == 4) {
+        purge_host_native_caches_internal();
+    }
     purge_allocator_internal();
     return pack_result(total_dn_bytes, skipped_dirty_pages);
 }

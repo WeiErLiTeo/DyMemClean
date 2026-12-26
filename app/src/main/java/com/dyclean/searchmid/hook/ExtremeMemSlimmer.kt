@@ -2,6 +2,8 @@ package com.dyclean.searchmid.hook
 
 import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import com.dyclean.searchmid.model.LogLevel
@@ -18,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
 /**
- * 抖音极限内存腰斩引擎（ExtremeMemSlimmer v3.4.0 — 三级纯净文件页快速精确回收版）：
+ * 抖音原生内存回收引擎（ExtremeMemSlimmer v3.4.0 — 三级纯净文件页快速精确回收版）：
  *
  * 1. 原生 ARM64 JNI（libdymemtrim.so v3.4.0）：
  *    - nativeTrimCleanPages(deep)：deep=true 时扫 /proc/self/smaps + /proc/self/pagemap，
@@ -38,6 +40,12 @@ object ExtremeMemSlimmer {
     private val tailPurgeScheduled = AtomicBoolean(false)
     private val handlesCached = AtomicBoolean(false)
     private val lastReclaimAt = AtomicLong(0L)
+    private val isAppInBackground = AtomicBoolean(false)
+    private val enteredBackgroundAtMs = AtomicLong(0L)
+    private val lastAllocatorPurgeAtMs = AtomicLong(0L)
+    private val lastFgColdPageTrimAtMs = AtomicLong(0L)
+    private val nextAllowedPurgeAtMs = AtomicLong(0L)
+    private val currentBackoffMs = AtomicLong(30_000L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var slimEnabled: Boolean = true
@@ -85,7 +93,11 @@ object ExtremeMemSlimmer {
     private const val QUOTA_CAP_MB = 128
     private const val FAKE_TOTAL_MEM_BYTES = 3L * 1024L * 1024L * 1024L
     private const val FAKE_AVAIL_MEM_BYTES = 768L * 1024L * 1024L
-    private const val PERIODIC_LIGHT_PURGE_MS = 10_000L
+    private const val PERIODIC_LIGHT_PURGE_MS = 60_000L
+    private const val BG_DWELL_BEFORE_PERIODIC_MS = 15_000L
+    private const val PURGE_BACKOFF_MIN_MS = 30_000L
+    private const val PURGE_BACKOFF_MAX_MS = 45_000L
+    private const val MIN_EFFECTIVE_RECLAIM_KB = 16_384L // 16 MB
     private const val SCUDO_MALLOPT_CLASS = "com.bytedance.sysoptimizer.ScudoMallopt"
     private const val SCUDO_M_PURGE_ALL = -104
     private const val SCUDO_M_PURGE = -101
@@ -101,6 +113,9 @@ object ExtremeMemSlimmer {
     private external fun nativeInstallDlopenGuard(): Int
 
     @JvmStatic
+    private external fun nativeGetDlopenBlockedCount(): Long
+
+    @JvmStatic
     private external fun nativeRemapAnonDexToFile(): Long
 
     @JvmStatic
@@ -114,6 +129,15 @@ object ExtremeMemSlimmer {
 
     @JvmStatic
     private external fun nativePurgeAllocator(): Long
+
+    @JvmStatic
+    private external fun nativePurgeNativeCachesAndAllocator(): Long
+
+    @JvmStatic
+    private external fun nativeCppEngineVersion(): String
+
+    @JvmStatic
+    private external fun nativeCppAnalyzeAndPageout(mode: Int, minColdKb: Int): LongArray?
 
     /**
      * 仅在抖音进程内将静态 Build 字段伪装为 OPPO A5（PBAM00，3GB 低端档，v6.0 对照实测立省 ~90MB Native Heap + ~26MB Java Heap）：
@@ -172,16 +196,146 @@ object ExtremeMemSlimmer {
         if (hookBlockMethods(cl, JATO_MIN_FREE_HEAP, listOf("nativeSetMinFreeHeapPecent", "setOOMEFreeHeapThreshold"), "堆空闲膨胀")) {
             blockedCount++
         }
+        if (hookBlockMethods(cl, "com.bytedance.sysoptimizer.HighLevelTrimMemory", listOf("disable"), "阻断HWUI高级Trim降级")) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.common.jato.gc.GCInfo",
+                listOf(
+                    "nativeSetForegroundHeapGrowthMultiplier",
+                    "nativeSetMaxFree",
+                    "nativeSetMinFree",
+                    "nativeSetStopForNativeAllocs",
+                    "nativeSetTargetFootprint",
+                    "nativeSetTargetUtilization"
+                ),
+                "阻断GCInfo堆膨胀"
+            )
+        ) {
+            blockedCount++
+        }
+        // v7.0.2（基于 libsysoptimizer.so / libjato.so / DEX 字节码实证）：
+        // 阻断字节反向内存扩张：禁止吞掉 HWUI mallopt purge、禁止扩容独立 jemalloc arena、
+        // 禁止劫持 ART SetIdealFootprint / 禁用 NativeAllocGC / requestTrim、
+        // 禁止额外囤积 GraphicBuffer、GPU 纹理缓存扩张与 Lighten Bitmap 监控 ShadowHook。
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.sysoptimizer.allocatorx.JemallocExtend",
+                listOf(
+                    "hwui_purge_control",
+                    "extend_arena",
+                    "renderthread_extend_arena",
+                    "player_lib_extend_arena",
+                    "art_extend_arena",
+                    "other_core_libs_extend_arena",
+                    "extend_arena_specific",
+                    "extend_arena_specific_2",
+                    "extend_multi_arena_to_auto"
+                ),
+                "阻断Jemalloc扩容与HWUI禁Purge"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.sysoptimizer.allocatorx.HeapGCOptimizerV2",
+                listOf(
+                    "disable_native_alloc_gc",
+                    "disable_request_trim",
+                    "optimize",
+                    "optimize_gc_step",
+                    "set_values",
+                    "set_gc_step_diff_value",
+                    "set_max_heap_usage_add_gcdiff"
+                ),
+                "阻断ART理想堆水位劫持与禁GC"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.sysoptimizer.NativeAllocatorOptimizer",
+                listOf("do_set_extra_graphic_buffer", "do_set_gui_extra_graphic_buffer", "do_jemalloc_decay_opt"),
+                "阻断额外GraphicBuffer与Decay拉长"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.sysoptimizer.HeapGCOptimizer",
+                listOf("heap_expand", "optimize"),
+                "阻断ART堆强制扩张"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.common.jato.gfx.RenderThreadOpt",
+                listOf("nativePinImagesOpt", "nativeResourceCacheOpt"),
+                "阻断GPU图片常驻Pin与纹理缓存扩张"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.common.jato.jit.JitCompileMethodPriority",
+                listOf("increaseCodeCache", "adjustJitCodeCacheGcThreshold", "keepJitCodeCacheMethod"),
+                "阻断JIT代码缓存扩张与延迟回收"
+            )
+        ) {
+            blockedCount++
+        }
+        if (hookBlockMethods(
+                cl,
+                "com.bytedance.lighten.core.bitmap.monitor.LightenBitmapMonitor",
+                listOf("init"),
+                "阻断LightenBitmapMonitor加载与ShadowHook"
+            )
+        ) {
+            blockedCount++
+        }
+        runCatching {
+            val smartCommentCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.ml.impl.comment.SmartCommentPreloadServiceImpl",
+                cl
+            ) ?: return@runCatching
+            XposedHelpers.findAndHookMethod(smartCommentCls, "enable", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (slimEnabled) {
+                        param.result = false
+                    }
+                }
+            })
+            blockedCount++
+        }
 
         val quotaHooked = hookMemoryQuotaCap()
 
-        // 冷启 1.5s：抢先尝试挂载 ByteHook 守卫（拦截早期 libbytebench / libbytennllm / libbmf_hydra_lite）
-        mainHandler.postDelayed({
-            workerExecutor.execute {
-                runCatching { retryByteHookGuardsIfNeeded() }
+        // v6.5.0：T=0ms 立即尝试挂载 Scudo/ByteHook 守卫（覆盖 libnativeloader.so），并在 150ms/500ms/1500ms/6000ms 快速补挂抢在重库加载前生效
+        if (soReady) {
+            runCatching { applyNativeAndArtTuningOnce() }
+            listOf(150L, 500L, 1_500L, 6_000L).forEach { delayMs ->
+                mainHandler.postDelayed({
+                    if (malloptGuardOk && dlopenGuardOk) return@postDelayed
+                    workerExecutor.execute {
+                        runCatching { retryByteHookGuardsIfNeeded() }
+                    }
+                }, delayMs)
             }
-        }, 1_500L)
-        // 冷启 12s：应用 Scudo 原生缓存封顶 + ByteHook 守卫 + ART 紧凑堆利用率 + 分配器空页归还
+        } else {
+            mainHandler.postDelayed({
+                workerExecutor.execute {
+                    runCatching { applyNativeAndArtTuningOnce() }
+                }
+            }, 1_500L)
+        }
+        // 冷启 12s：清理过期 dexback + Jato MadviseFree + 首轮分配器空页归还
         mainHandler.postDelayed({
             workerExecutor.execute {
                 runCatching {
@@ -211,8 +365,8 @@ object ExtremeMemSlimmer {
         HostRuntime.log(
             LogLevel.INFO,
             "LEAK",
-            "极限内存腰斩引擎（ExtremeMemSlimmer v6.2.0）已挂载",
-            "ARM64原生C库=${if (soReady) "OK(v6.2)" else "FALLBACK"} · Jato拦截 $blockedCount 项 · OPPO A5(PBAM00)3GB档=${if (quotaHooked) "${QUOTA_CAP_MB}MB" else "OFF"} · 10s零IO冷页微收割+SyscallGuard=ON"
+            "底层内存优化模块（v7.0.2）已挂载",
+            "ARM64原生C/C++库=${if (soReady) "OK(v7.0.2)" else "FALLBACK"} · Jato/SysOpt拦截 $blockedCount 项 · OPPO A5(PBAM00)3GB档=${if (quotaHooked) "${QUOTA_CAP_MB}MB" else "OFF"} · DlopenGuard+SyscallGuard=ON"
         )
     }
 
@@ -234,14 +388,14 @@ object ExtremeMemSlimmer {
         if (rt != null && utilM != null && !artUtilConfigured) {
             artUtilConfigured = true
             val ok = runCatching {
-                utilM.invoke(rt, 0.85f)
+                utilM.invoke(rt, 0.72f)
                 true
             }.getOrDefault(false)
             HostRuntime.log(
                 LogLevel.INFO,
                 "LEAK",
-                "ART 紧凑堆利用率调优",
-                "targetHeapUtilization=0.85f | ok=$ok"
+                "ART 紧凑堆利用率调优 (v6.7.0)",
+                "targetHeapUtilization=0.72f (避开0.75撤离抖动线) | ok=$ok"
             )
         }
     }
@@ -301,7 +455,14 @@ object ExtremeMemSlimmer {
             runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v420.so").delete() }
             runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v500.so").delete() }
             runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v600.so").delete() }
-            val outFile = File(app.codeCacheDir, "dyclean_libdymemtrim_v620.so")
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v620.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v630.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v650.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v651.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v691.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v700.so").delete() }
+            runCatching { File(app.codeCacheDir, "dyclean_libdymemtrim_v701.so").delete() }
+            val outFile = File(app.codeCacheDir, "dyclean_libdymemtrim_v702.so")
             val apkFile = File(apkPath)
             ZipFile(apkFile).use { zip ->
                 val entry = zip.getEntry("lib/arm64-v8a/libdymemtrim.so") ?: return false
@@ -327,11 +488,127 @@ object ExtremeMemSlimmer {
         }.getOrDefault(false)
     }
 
+    /**
+     * 供 MemoryGuardEngine 同步前后台状态：
+     * 前台绝不执行周期性冷页踢出或全堆锁扫描；退后台重置退避计时并记录驻留起点。
+     */
+    fun triggerPurgeAllocatorOnlyAsync(reason: String) {
+        if (!slimEnabled || !nativeLoaded.get()) return
+        workerExecutor.execute {
+            runCatching { triggerPurgeAllocatorOnly(reason) }
+        }
+    }
+
+    /**
+     * v7.0.0 C++17 原生引擎异步入口：
+     * - deepColdPageout = false（前台安全模式）：零分配读取 smaps_rollup + mallopt(M_PURGE_ALL/M_PURGE) 归还碎片空闲页；
+     * - deepColdPageout = true（退后台模式）：额外对超大非热匿名冷页执行无损 MADV_COLD 标冷，让内核优先回收。
+     */
+    fun triggerCppMemTrimAsync(reason: String, deepColdPageout: Boolean = false) {
+        if (!slimEnabled || !nativeLoaded.get()) return
+        val now = System.currentTimeMillis()
+        if (!deepColdPageout && now - lastAllocatorPurgeAtMs.get() < 35_000L) return
+        if (!purgeInFlight.compareAndSet(false, true)) return
+        workerExecutor.execute {
+            try {
+                if (!slimEnabled || deepColdPageout != isAppInBackground.get()) return@execute
+                val bgAudioActive = isBgAudioActive()
+                val effectivePageout = deepColdPageout && !bgAudioActive
+                lastAllocatorPurgeAtMs.set(System.currentTimeMillis())
+                val stats = runCatching {
+                    nativeCppAnalyzeAndPageout(if (effectivePageout) 1 else 0, 512)
+                }.getOrNull() ?: return@execute
+                if (stats.size >= 5) {
+                    val pssMb = stats[0] / 1024L
+                    val dirtyMb = stats[1] / 1024L
+                    val swapMb = stats[2] / 1024L
+                    val coldMb = stats[3] / 1024L
+                    val purgeCode = stats[4]
+                    val ver = runCatching { nativeCppEngineVersion() }.getOrDefault("C++17")
+                    val audioTag = if (deepColdPageout && bgAudioActive) " | 音频保护降级标冷" else ""
+                    HostRuntime.log(
+                        LogLevel.HIT,
+                        "LEAK",
+                        "C++17 原生内存回收 ($reason)",
+                        "引擎=$ver | PSS=${pssMb}MB | PrivateDirty=${dirtyMb}MB | SwapPss=${swapMb}MB | 标冷=${coldMb}MB | Purge=$purgeCode$audioTag"
+                    )
+                }
+            } finally {
+                purgeInFlight.set(false)
+            }
+        }
+    }
+
+    fun onForegroundChanged(inBackground: Boolean) {
+        val prev = isAppInBackground.getAndSet(inBackground)
+        if (inBackground && !prev) {
+            enteredBackgroundAtMs.set(System.currentTimeMillis())
+            // 退后台重置退避，确保后台窗口可以立即执行一次有效归还
+            currentBackoffMs.set(PURGE_BACKOFF_MIN_MS)
+            nextAllowedPurgeAtMs.set(0L)
+        } else if (!inBackground) {
+            enteredBackgroundAtMs.set(0L)
+        }
+    }
+
+    /**
+     * 读取 /proc/self/smaps_rollup 的三项核心指标 (PssKb, PrivateDirtyKb, SwapPssKb)，
+     * 严区分物理脏页、ZRAM 交换页与文件页，避免误判释放效果。
+     */
+    fun readSmapsRollupTripleKb(): Triple<Long, Long, Long>? {
+        return runCatching {
+            val f = File("/proc/self/smaps_rollup")
+            if (!f.canRead()) return@runCatching null
+            var pss = 0L
+            var privDirty = 0L
+            var swapPss = 0L
+            f.forEachLine { line ->
+                when {
+                    line.startsWith("Pss:") -> pss = parseKbValue(line)
+                    line.startsWith("Private_Dirty:") -> privDirty = parseKbValue(line)
+                    line.startsWith("SwapPss:") -> swapPss = parseKbValue(line)
+                }
+            }
+            if (pss > 0L || privDirty > 0L || swapPss > 0L) Triple(pss, privDirty, swapPss) else null
+        }.getOrNull()
+    }
+
+    /**
+     * 读取 /proc/self/smaps_rollup 的 Private_Dirty + SwapPss (KB)，
+     * 真实衡量物理+ZRAM 总占用变化，防止“只把内存挪进 ZRAM 却误判已释放”的假象。
+     */
+    fun readRealFootprintKb(): Long {
+        val t = readSmapsRollupTripleKb() ?: return -1L
+        val sum = t.second + t.third
+        return if (sum > 0L) sum else -1L
+    }
+
+    private fun parseKbValue(line: String): Long {
+        val idx = line.indexOf(':')
+        if (idx < 0) return 0L
+        var num = 0L
+        var started = false
+        for (i in (idx + 1) until line.length) {
+            val c = line[i]
+            if (c in '0'..'9') {
+                num = num * 10L + (c - '0')
+                started = true
+            } else if (started) {
+                break
+            }
+        }
+        return num
+    }
+
     private fun schedulePeriodicSlim() {
         mainHandler.postDelayed({
-            if (slimEnabled) {
-                workerExecutor.execute {
-                    runCatching { triggerFastCodeMicroTrim() }
+            if (slimEnabled && isAppInBackground.get()) {
+                val bgSince = enteredBackgroundAtMs.get()
+                val now = System.currentTimeMillis()
+                if (bgSince > 0L && now - bgSince >= BG_DWELL_BEFORE_PERIODIC_MS) {
+                    workerExecutor.execute {
+                        runCatching { triggerFastCodeMicroTrim() }
+                    }
                 }
             }
             schedulePeriodicSlim()
@@ -339,11 +616,11 @@ object ExtremeMemSlimmer {
     }
 
     /**
-     * v6.0.0：前台 10s 极速零 IO 纯净冷页微收割（mode=3 + M_PURGE_ALL + VMRuntime.trimHeap）：
-     * 仅回收 Private_Dirty==0 的 vdex/odex/非热so/跨包APK/字体，不走 mincore/pread、不触发 GC、不碰 UI，耗时 < 2ms。
+     * v6.7.0：仅限退后台驻留 >= 15s 后执行的低开销冷页轻量回收，彻底杜绝前台 10s 周期踢页引起的 150ms 掉帧。
      */
     fun triggerFastCodeMicroTrim(): Boolean {
         if (!slimEnabled) return false
+        if (!isAppInBackground.get()) return false
         if (!purgeInFlight.compareAndSet(false, true)) return false
         return try {
             val cl = hostClassLoader
@@ -369,21 +646,127 @@ object ExtremeMemSlimmer {
     }
 
     /**
-     * 供 MemoryGuardEngine 及内部统一复用的零反射分配器空页回收入口：
-     * 带 purgeInFlight 并发去重，消除重复 mallopt(-104) 全堆锁扫描。
+     * 前台软预算 / 返回主页专用异步原生回收（零代码页踢出、零 MADV_COLD）：
+     * 释放已加载的 WCDB2 SQLite 页缓存 + TTText HarfBuzz 排版缓存 + Scudo/jemalloc M_PURGE_ALL + ART trimHeap。
+     */
+    fun triggerForegroundBudgetPurgeAsync(reason: String) {
+        if (!slimEnabled) return
+        workerExecutor.execute {
+            runCatching { triggerPurgeAllocatorOnly(reason) }
+        }
+    }
+
+    /**
+     * 前台安全冷文件页异步微回收（返回 true 表示已投递异步任务，由其内部统一执行单次 Purge 避免并发抢锁）：
+     * - 1,080–1,249 MiB：使用 mode=3（仅收纯净 vdex/r--p/dyclean_dexback，不动 r-xp，避开代码缺页抖动）；
+     * - >= 1,250 MiB：升级 mode=4（追加收紧非热零脏页 r-xp 与 WCDB2/HarfBuzz 缓存，仍避让播放/解码/网络/音频热库及双第三方插件）；
+     * - 严格在拿到 purgeInFlight 后才消耗冷却时间戳，并分列记录 PSS / PrivateDirty / SwapPss 前后对比。
+     */
+    fun triggerForegroundColdPageTrimAsync(reason: String, pssKb: Long): Boolean {
+        if (!slimEnabled || !nativeLoaded.get()) return false
+        if (isAppInBackground.get()) return false
+        val now = System.currentTimeMillis()
+        val isSevere = pssKb >= 1_250L * 1024L
+        val cooldownMs = when {
+            isSevere -> 18_000L
+            pssKb > 1_150L * 1024L -> 25_000L
+            else -> 40_000L
+        }
+        if (now - lastFgColdPageTrimAtMs.get() < cooldownMs) return true
+
+        workerExecutor.execute {
+            if (!slimEnabled || isAppInBackground.get()) return@execute
+            val execNow = System.currentTimeMillis()
+            val prev = lastFgColdPageTrimAtMs.get()
+            if (execNow - prev < cooldownMs) return@execute
+            if (!purgeInFlight.compareAndSet(false, true)) return@execute
+            lastFgColdPageTrimAtMs.set(execNow)
+            try {
+                val cl = hostClassLoader
+                if (cl != null) ensureHandlesCached(cl)
+
+                val before = readSmapsRollupTripleKb()
+                val mode = if (isSevere) 4 else 3
+                val packed = runCatching { nativeTrimCleanPagesEx(mode) }.getOrDefault(-1L)
+                val dnMb = if (packed >= 0L) (packed and MASK_U24) / 1024L else 0L
+                val skippedDirty = if (packed >= 0L) (packed ushr 24) and MASK_U24 else 0L
+
+                var extraActions = ""
+                if (pssKb > 1_150L * 1024L) {
+                    val rt = vmRuntimeObj
+                    val trimM = vmTrimHeapMethod
+                    if (rt != null && trimM != null) {
+                        runCatching { trimM.invoke(rt) }
+                        extraActions = if (mode == 4) "+WCDB2/HarfBuzz+ArtTrim" else "+ArtTrim"
+                    }
+                }
+                val after = readSmapsRollupTripleKb()
+                val metrics = if (before != null && after != null) {
+                    val bPss = before.first / 1024L
+                    val aPss = after.first / 1024L
+                    val bDirty = before.second / 1024L
+                    val aDirty = after.second / 1024L
+                    val bSwap = before.third / 1024L
+                    val aSwap = after.third / 1024L
+                    "PSS=${bPss}->${aPss}MB(净降${bPss - aPss}MB) | PrivateDirty=${bDirty}->${aDirty}MB | SwapPss=${bSwap}->${aSwap}MB"
+                } else {
+                    "smaps不可读"
+                }
+                HostRuntime.log(
+                    LogLevel.HIT,
+                    "LEAK",
+                    "前台冷文件页回收 ($reason)",
+                    "mode=$mode$extraActions | 冷页=${dnMb}MB | 避让脏页=${skippedDirty}页 | $metrics"
+                )
+            } finally {
+                purgeInFlight.set(false)
+            }
+        }
+        return true
+    }
+
+    /**
+     * 供 MemoryGuardEngine 及内部统一复用的零反射分配器空页回收入口（v7.0.2）：
+     * 1. 带 purgeInFlight 并发去重 + smaps_rollup 真实收益校验；
+     * 2. 前台预算与返回主页入口已自带严格冷却，直接执行 WCDB2/HarfBuzz 原生缓存释放 + M_PURGE_ALL；
+     * 3. 其余前台频繁调用若连续无效归还（净降 < 16MB）自动指数退避（60s -> 120s -> 240s -> 300s）。
      */
     fun triggerPurgeAllocatorOnly(reason: String): Boolean {
         if (!slimEnabled) return false
+        val now = System.currentTimeMillis()
+        val isForceOrBg = isAppInBackground.get() ||
+            reason.contains("手动") ||
+            reason.contains("退后台") ||
+            reason.contains("冷启") ||
+            reason.contains("前台预算") ||
+            reason.contains("前台超线") ||
+            reason.contains("高压") ||
+            reason.contains("兜底") ||
+            reason.contains("返回主页")
+        if (!isForceOrBg && now < nextAllowedPurgeAtMs.get()) {
+            return false
+        }
+        val isHardManualOrBg = isAppInBackground.get() || reason.contains("手动") || reason.contains("退后台")
+        val minDebounceMs = if (isForceOrBg) 15_000L else 5_000L
+        if (!isHardManualOrBg && now - lastAllocatorPurgeAtMs.get() < minDebounceMs) {
+            return false
+        }
         if (!purgeInFlight.compareAndSet(false, true)) return false
         return try {
             val cl = hostClassLoader
             if (cl != null) ensureHandlesCached(cl)
 
-            val actions = ArrayList<String>(4)
+            val beforeTriple = readSmapsRollupTripleKb()
+            val beforeKb = beforeTriple?.let { it.second + it.third } ?: -1L
+            val actions = ArrayList<String>(5)
             var purged = false
 
             if (nativeLoaded.get()) {
-                val mode = runCatching { nativePurgeAllocator() }.getOrDefault(0L)
+                val packed = runCatching { nativePurgeNativeCachesAndAllocator() }.getOrDefault(0L)
+                val mode = packed and 0xFFL
+                val cacheMask = (packed ushr 8) and 0xFFL
+                if ((cacheMask and 1L) != 0L) actions.add("WCDB2Purge")
+                if ((cacheMask and 2L) != 0L) actions.add("HarfBuzzPurge")
                 if (mode > 0L) {
                     purged = true
                     actions.add(
@@ -429,12 +812,38 @@ object ExtremeMemSlimmer {
                 actions.add("ArtTrim")
             }
 
+            val afterTriple = readSmapsRollupTripleKb()
+            val afterKb = afterTriple?.let { it.second + it.third } ?: -1L
+            val deltaKb = if (beforeKb > 0L && afterKb > 0L) (beforeKb - afterKb) else 0L
+            lastAllocatorPurgeAtMs.set(now)
+
+            if (!isForceOrBg) {
+                if (deltaKb >= MIN_EFFECTIVE_RECLAIM_KB) {
+                    currentBackoffMs.set(PURGE_BACKOFF_MIN_MS)
+                    nextAllowedPurgeAtMs.set(now + PURGE_BACKOFF_MIN_MS)
+                } else {
+                    val cur = currentBackoffMs.get()
+                    val next = (cur * 2L).coerceAtMost(PURGE_BACKOFF_MAX_MS)
+                    currentBackoffMs.set(next)
+                    nextAllowedPurgeAtMs.set(now + cur)
+                }
+            }
+
             if (actions.isNotEmpty() && reason != "周期轻度Native碎片归还") {
+                val deltaStr = if (beforeTriple != null && afterTriple != null) {
+                    val bPss = beforeTriple.first / 1024L
+                    val aPss = afterTriple.first / 1024L
+                    val bDirty = beforeTriple.second / 1024L
+                    val aDirty = afterTriple.second / 1024L
+                    val bSwap = beforeTriple.third / 1024L
+                    val aSwap = afterTriple.third / 1024L
+                    " | 真实净降=${deltaKb / 1024L}MB | PSS=${bPss}->${aPss}MB | PrivateDirty=${bDirty}->${aDirty}MB | SwapPss=${bSwap}->${aSwap}MB"
+                } else ""
                 HostRuntime.log(
                     LogLevel.HIT,
                     "LEAK",
                     "轻量内核碎片归还 ($reason)",
-                    "执行通道: ${actions.joinToString("+")}"
+                    "执行通道: ${actions.joinToString("+")}$deltaStr"
                 )
             }
             actions.isNotEmpty()
@@ -507,12 +916,26 @@ object ExtremeMemSlimmer {
     }
 
     /**
-     * 核心内核瘦身：
+     * 独立后台音频播放态检测（DBgPlayService / AudioManager）：
+     * 退后台听声音期间严禁 mode=2 裁剪热库或执行大页标冷。
+     */
+    private fun isBgAudioActive(): Boolean {
+        val app = hostApp ?: (HostRuntime.appContext as? Application)
+        if (app != null && runCatching { MemoryGuardEngine.isBackgroundAudioActive(app) }.getOrDefault(false)) {
+            return true
+        }
+        val am = runCatching { app?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+        return am != null && runCatching { am.isMusicActive }.getOrDefault(false)
+    }
+
+    /**
+     * 退后台内存收缩：
      * - deep = false（前台）：跳过文件 madvise，仅做分配器回收
      * - deep = true（退后台）：Pagemap 引导纯净文件页 MADV_DONTNEED（避让脏页/RELRO COW 页）+ 分配器回收 + WebView 收缩 + 顺带 flush 桥接批处理
+     * - 检测到退后台音频播放活跃时：强制降级 mode=1 保护播放器热库，禁止 mode=2。
      */
     fun triggerExtremeShrink(reason: String, deep: Boolean, includeHotRxp: Boolean = false) {
-        if (!slimEnabled) return
+        if (!slimEnabled || !isAppInBackground.get()) return
         val cl = hostClassLoader ?: return
         val now = System.currentTimeMillis()
         val cooldown = if (deep) 8_000L else 25_000L
@@ -527,6 +950,7 @@ object ExtremeMemSlimmer {
         try {
             ensureHandlesCached(cl)
             val actions = ArrayList<String>(6)
+            val bgAudioActive = isBgAudioActive()
 
             // 1. 先解除字节 mlock 锁页
             runCatching { munlockCodeItemMethod?.invoke(null) }
@@ -534,18 +958,23 @@ object ExtremeMemSlimmer {
 
             // 2. 深度收缩时先执行匿名 DEX 磁盘替身转换（对已转换段零开销），再执行原生三档冷页回收
             if (nativeLoaded.get()) {
-                if (deep) {
+                if (!isAppInBackground.get()) return
+                val protectAudio = bgAudioActive || isBgAudioActive()
+                if (deep && !protectAudio) {
                     runCatching { triggerDexBackRemap(reason) }
                 }
+                if (!isAppInBackground.get()) return
                 runCatching {
-                    val mode = if (!deep) 0 else if (includeHotRxp) 2 else 1
+                    val effectiveHotRxp = includeHotRxp && !protectAudio
+                    val mode = if (!deep) 0 else if (effectiveHotRxp) 2 else 1
                     val packed = nativeTrimCleanPagesEx(mode)
                     if (packed >= 0L) {
                         val dnKb = packed and MASK_U24
                         val skippedDirty = (packed ushr 24) and MASK_U24
                         if (dnKb > 0L || skippedDirty > 0L) {
+                            val audioNote = if (protectAudio) ",音频保护mode=1" else ""
                             actions.add(
-                                "纯净文件页回收${dnKb / 1024L}MB(mode=$mode,避让脏页${skippedDirty}页)+Purge"
+                                "纯净文件页回收${dnKb / 1024L}MB(mode=$mode$audioNote,避让脏页${skippedDirty}页)+Purge"
                             )
                         }
                     }
@@ -592,17 +1021,18 @@ object ExtremeMemSlimmer {
                 HostRuntime.flushBridgeNow()
             }
 
-            // 5. 深度收缩后预约 +1.8s 延迟尾波归还：收割 NativeAllocationRegistry 延迟析构出的 Native Heap Free
+            // 5. 深度收缩后预约 +1.8s 延迟尾波归还：回收 NativeAllocationRegistry 延迟析构出的 Native Heap Free
             if (deep && nativeLoaded.get() && tailPurgeScheduled.compareAndSet(false, true)) {
                 mainHandler.postDelayed({
                     tailPurgeScheduled.set(false)
-                    if (!slimEnabled) return@postDelayed
+                    if (!slimEnabled || !isAppInBackground.get()) return@postDelayed
                     workerExecutor.execute {
+                        if (!slimEnabled || !isAppInBackground.get()) return@execute
                         runCatching {
                             nativePurgeAllocator()
                             val vmRt = vmRuntimeObj
                             if (vmRt != null) {
-                                runCatching { vmSetTargetHeapUtilizationMethod?.invoke(vmRt, 0.85f) }
+                                runCatching { vmSetTargetHeapUtilizationMethod?.invoke(vmRt, 0.72f) }
                                 runCatching { vmTrimHeapMethod?.invoke(vmRt) }
                             }
                         }
@@ -611,11 +1041,13 @@ object ExtremeMemSlimmer {
             }
 
             if (actions.isNotEmpty()) {
+                val dlopenBlocked = getDlopenBlockedCount()
+                val extra = if (dlopenBlocked > 0L) " | C层Dlopen拦截=${dlopenBlocked}次" else ""
                 HostRuntime.log(
                     LogLevel.HIT,
                     "LEAK",
-                    "内核级瘦身完成 ($reason)",
-                    "执行通道: ${actions.joinToString("+")}"
+                    "原生内存回收完成 ($reason)",
+                    "执行通道: ${actions.joinToString("+")}$extra"
                 )
             }
         } finally {
@@ -687,6 +1119,11 @@ object ExtremeMemSlimmer {
      * 只读读取 /proc/self/smaps 四项快速统计（MB）：
      * [0]=libc_malloc, [1]=dalvik_main, [2]=vdex, [3]=quickjs；未加载原生库时返回 null。
      */
+    fun getDlopenBlockedCount(): Long {
+        if (!nativeLoaded.get()) return 0L
+        return runCatching { nativeGetDlopenBlockedCount() }.getOrDefault(0L)
+    }
+
     fun readQuickSmapsStats(): LongArray? {
         if (!nativeLoaded.get()) return null
         return runCatching {

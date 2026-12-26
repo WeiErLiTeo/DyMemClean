@@ -2,11 +2,17 @@ package com.dyclean.searchmid.hook
 
 import android.app.Activity
 import android.app.Application
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import com.dyclean.searchmid.model.LogLevel
 import com.dyclean.searchmid.model.ModuleConfig
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import java.lang.ref.WeakReference
@@ -19,14 +25,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 抖音极致性能优化与底层库治理引擎（PerfTurbo v3.5.1）：
+ * 抖音性能优化与底层治理引擎（PerfTurbo v5.3.0）：
  * 所有目标类与方法均基于已核实 DEX 签名，
- * 严守安全红线：放行 InitApplog / ApplogUserTask / RouteMonitor / LaunchAB 及用户主动拍摄/支付/客服。
+ * 严守安全红线：放行 InitApplog / ApplogUserTask / RouteMonitor / LaunchAB、DBgPlayService 及用户主动操作。
  */
 object PerfTurboEngine {
     private const val DOUYIN_41_5_0_VER_CODE = 410501L
     private const val KEVA_PATCH_PREFS = "dyclean_keva_patch_state"
     private const val KEY_KEVA_PATCHED = "telemetry_keva_patched"
+    private const val KEY_R4_KEVA_PATCHED = "r4_mem_opt_keva_patched"
 
     // 严禁开启的 4 个排雷黑名单键（无效或反向增内存）：
     // render_node_memory_opt / class_dexcache_preload_opt / dex_startup_mem_opt / media_codec_buffer_queue_opt
@@ -42,6 +49,7 @@ object PerfTurboEngine {
     private val veProbeCount = AtomicInteger(0)
 
     // 热路径派生开关：配置更新时同步刷新，避免高频 Hook 反复解引用配置对象
+    @Volatile private var memOptEnabled: Boolean = true
     @Volatile private var telemetryMuted: Boolean = true
     @Volatile private var pitayaDisabled: Boolean = true
     @Volatile private var adLuckyDisabled: Boolean = true
@@ -55,6 +63,127 @@ object PerfTurboEngine {
     // keva_thread_count_ab 精确读取与 SP 指针快路
     @Volatile private var kevaAbSpRef: WeakReference<Any>? = null
     private val kevaSpGetIntHooked = AtomicBoolean(false)
+
+    // 41.5.0 EnginePreloader 实例弱引用（用于后台温和修剪零淘汰的 LJJIIJ/LJJIIJZLJL Map）
+    @Volatile private var enginePreloaderRef: WeakReference<Any>? = null
+    private const val ENGINE_PRELOADER_CLS =
+        "com.ss.android.ugc.aweme.video.preload.enginepreloader.EnginePreloader"
+    private const val LYNX_ENV_CLS = "com.lynx.tasm.LynxEnv"
+    private const val MDL_KEY_MAX_CACHE_SIZE = 1
+    private const val MDL_KEY_MAX_CACHE_SIZE_ALT = 0x1d19 // 7449 -> ik=57 -> MDLConfigCenter+0x790 (main_cache_max_size)
+    private const val MDL_KEY_PRELOAD_PARALLEL_NUM = 0x66 // 102 -> ik=17 -> MDLConfigCenter+0x50 (preload_parallel_num)
+    private const val MDL_KEY_RING_BUFFER_SIZE = 0x1ce0   // 7392 -> MDLConfigCenter+0x48
+    private const val MDL_KEY_QUEUE_LIMIT = 0x1d0f        // 7439 -> MDLConfigCenter+0x418
+    private const val MAX_MDL_PRELOAD_PARALLEL_NUM = 2    // X.0Ebq.LJIJJ 默认 1，仅防 AB 拉爆
+    private const val MAX_MDL_RING_BUFFER_SIZE = 8192     // X.0Ebq.LLIILII 默认 0x2000
+    private const val MAX_MDL_QUEUE_LIMIT = 20            // X.0Ebq.LLLLL 默认 20
+    private const val MAX_PRELOAD_EXEC_COUNT = 2L       // X.0Ebp.LJ.LIZJ 默认 4
+    private const val MAX_PRELOAD_ADD_COUNT = 8L        // X.0Ebp.LIZLLL.LIZJ 默认 20
+    private const val MAX_PRELOADER_MAP_HIGH = 64
+    private const val MAX_PRELOADER_MAP_TARGET = 32
+    private const val MAX_LYNX_QUICK_CTX_POOL_SIZE = 2  // 原默认 5
+
+    // Round 4 字节码实证常量（41.5.0）
+    private const val THREAD_POOL_HELPER_CLS = "com.ss.android.ugc.aweme.thread.ThreadPoolHelper"
+    private const val OBF_415_TP_IO_FACTORY = "X.1jBe"
+    private const val OBF_415_KEVA_PRELOAD_SYNC = "X.1JtJ"
+    private const val OBF_415_AB_REPO_SYNC = "X.1JEA"
+    private const val AB_MANAGER_CLS = "com.bytedance.ies.abmock.ABManager"
+    private const val MAX_TP_IO_POOL_SIZE = 24
+    private const val MAX_TP_KEEP_ALIVE_SEC = 12
+    private const val MAX_TP_SERIAL_FIXED_KEEP_ALIVE_SEC = 15
+    private const val MAX_SEARCH_PRE_RENDER_POOL_SIZE = 2
+    // Round 6 字节码与 libttmplayer.so 实证常量
+    private const val AJ_MEDIA_CODEC_CLS = "com.ss.ttm.player.AJMediaCodec"
+    private const val MAX_MEDIA_CODEC_PERSIST_POOL_SIZE = 2 // LX/1f3x 默认 2，AB 可拉高至 5
+    private const val OBF_415_KEVA_PRELOAD_DUMP_TASK = "X.1Jji"
+    private const val MAX_KEVA_PRELOAD_NAMES_SIZE = 64
+    private const val DPLAYER_PRELOAD_HELPER_CLS =
+        "com.ss.android.ugc.aweme.o.strategy.preload.DStrategyPreloadVideoHelper"
+    private const val OBF_415_PINCH_PRESENTER = "X.10oC"
+    private const val OBF_415_PINCH_LEAK_FIX_FLAG = "X.00U6"
+    private const val PINCH_VM_CLS = "com.ss.android.ugc.aweme.pinch.vm.PinchViewModel"
+    private const val OBF_415_HIGH_THREAD_OPT = "X.1J8U"
+    // Round 7 字节码实证常量（41.5.0）
+    private const val BDX_WEBVIEW_PRELOAD_TASK_CLS =
+        "com.ss.android.ugc.aweme.legoImp.task.BDXWebViewPreloadTask"
+    private const val OBF_415_AUDIO_TRACK_POOL_LEGACY = "X.1f4P"
+    private const val OBF_415_AUDIO_TRACK_POOL_REFACTOR = "X.1f4Q"
+    private const val REVERTED_PRELOAD_MSG_RECYCLE_KEY = "com/bytedance/ies/im/core/exp/PreloadMessageRecycleExp"
+    // 41.5.0 字节码实证：
+    // - SharePreferencePreloadTask.run (classes35.dex 0099..009b) 仅在 keva_repo_preload_ab == 1 时走精简预加载名单（值 3 跳过）；
+    // - LX/0946.LIZ() (classes50.dex 0018..001b) 在 keva_repo_preload_ab == 1 || 3（且 KevaDisablePreloadAB == 1 且 LX/1JtJ.LIZ == false）时返回 true，
+    //   跳过旧版全量 SP/Keva 预加载任务。故统一取 1。
+    private const val KEVA_REPO_PRELOAD_AB_DISABLE_LEGACY_PRELOAD = 1
+    private const val STARTUP_EXTREME_FORCE_DOWNGRADE = 0x8000
+    private const val COLD_BOOT_REPO_NAME = "ab_repo_cold_boot"
+
+    // ThreadPoolHelper 原始值快照（仅用于 memOptEnabled 由开切关时安全还原）
+    private val tpStateLock = Any()
+    @Volatile private var tpHelperClsRef: Class<*>? = null
+    private var tpOrigIoPoolSize: Int? = null
+    private var tpOrigKeepAliveSec: Int? = null
+    private var tpOrigSerialKeepAliveSec: Int? = null
+    private var tpOrigExistingIoMaxSize: Int? = null
+    private var tpOrigExistingIoKeepAliveMs: Long? = null
+    private var tpExistingIoRef: java.lang.ref.WeakReference<java.util.concurrent.ThreadPoolExecutor>? = null
+    private val highThreadPoolTimeoutApplied = AtomicBoolean(false)
+    @Volatile private var highThreadPoolRef: WeakReference<java.util.concurrent.ThreadPoolExecutor>? = null
+    @Volatile private var abRepoNameField: Field? = null
+    @Volatile private var abRepoNameFieldResolved: Boolean = false
+
+    private val R4_COLD_BOOT_BOOL_KEYS: Map<String, Boolean> = mapOf(
+        "com/ss/android/ugc/aweme/ab/NetworkResponseMemOptExp" to true,
+        "com/ss/android/ugc/aweme/experiment/ConnectManagerLeakOptAB" to true,
+        "com/ss/android/ugc/aweme/experiment/JatoDisableGCAfterLaunch" to true,
+        // 实证：NetXCacheHandler 内 LX/1FiJ.run() 严格持锁仅清理已超过 TTL 过期时间的 SsResponse 内存缓存，
+        // 空表自动 shutdownNow()，LX/1FiK 在 NetworkService.LIZJ 中本来就已构造，零弱网副作用
+        "com/ss/android/ugc/aweme/experiment/NetXCacheCleanEnableOpt" to true,
+        // LX/1JZY.LIZJ(0x8000, ...) 内部强依赖 LX/03Vk.LIZ()，必须同步开启作为 forceDowngrade 总闸门
+        "com/ss/android/ugc/aweme/experiment/AnrStartDowngradeOpt" to true
+        // 已实证排除 PreloadMessageRecycleExp：classes43.dex :: LX/1ZNI.LIZJ..LJI 全是非线程安全 LinkedHashMap，
+        // LIZIZ() 与 LIZLLL() 均在 monitor-exit 后无锁读 LIZLLL/LJ/LJFF，与 LX/1T1y.LJIIJ -> LX/1ZM9.LJIJI 持锁 remove() 存在跨线程 TOCTOU 竞态。
+    )
+
+    // 注：未写入 HighThreadSizeExperiment（classes35.dex :: LX/1J8U.LIZIZ 线程池构造确有读取 LX/03he，
+    // 默认值为 5；并非死键，保持宿主默认即可）及 io_pool_size_repo=2（LX/1Isx.LIZ 会直接将其 sput 进 ThreadPoolHelper.LIZLLL 饿死全局 tp-io）。
+    // Round 5 字节码实证常量（41.5.0）
+    private const val OBF_415_COMMENT_HIGH_MEM_REDUCE = "X.00uX"
+    private const val OBF_415_CONNECT_MGR_LEAK_OPT = "X.1J6C"
+    private const val OBF_415_COLD_BOOT_IO_OVERRIDE = "X.1Isx"
+    private const val OBF_415_COLD_LAUNCH_FLAG = "X.1Im1"
+    private const val NITA_CONFIG_SERVICE_IMPL_CLS = "com.ss.android.ugc.aweme.services.NitaConfigServiceImpl"
+
+    // X.00uX.LIZ() 原为 Kotlin Lazy 进程内恒定值；首次命中用 AtomicInteger 锁存（-1=未定, 0=false, 1=true），
+    // 消除 AtomicReference<Boolean?> 装箱警告并杜绝动态切开关造成 LX/0a33 强/弱引用错位。
+    // 初始化顺序保障：HostRuntime.init() 先同步 loadInitialConfig()，install() 注册 listener 时同步回调 syncFlags(config)，故不会早于本地配置初始化。
+    private val commentHighMemEffective = AtomicInteger(-1)
+    @Volatile private var coldLaunchFlagField: Field? = null
+    @Volatile private var coldLaunchFlagFieldResolved: Boolean = false
+
+    private val R4_COLD_BOOT_INT_KEYS: Map<String, Int> = mapOf(
+        "com/ss/android/ugc/aweme/experiment/ThinMemoryLeakFix" to 1,
+        "com/ss/android/ugc/aweme/experiment/ViewLeakFixV1" to 1,
+        // Round 5 实证：LX/1NlX.LJIIIZ 与 LX/1Nlc.LJIIIZ 仅在 == 1 时移除 LinkedHashSet 并清空 View[] 槽位
+        "com/ss/android/ugc/aweme/experiment/ViewPagerSyncFrameStateLeakFix" to 1,
+        // Round 6 实证：LX/090Q -> HunterCardContainerView.LIZ 绑定 feedItemFragment.lifecycle（为空置 null 防复用残留）
+        "com/ss/android/ugc/aweme/experiment/AlienCardHunterLifecycleLeakFix" to 1,
+        // Round 6 实证：LX/090N -> LX/10dY.onRecycle 回收时调 HunterContainerView.destroy() 释放离屏容器
+        "com/ss/android/ugc/aweme/experiment/AlienCardHunterDestroyOnRecycleExp" to 1,
+        // Round 6 实证：仅开启 bit 1 (2) -> LX/1J8U.LJ 收敛 LX/1J8O 每文件裸 TransmitThread 进 5 线程有界池，不动 FeedCacheLoader(bit 0) 和 LX/1It4(bit 2)
+        "com/ss/android/ugc/aweme/experiment/HighThreadOptExperiment" to 2,
+        // Round 7 实证：InitApplog.LIZIZ 写入 LX/1hT3.LIZJ（默认 200），限制冷启 AppLog 未就绪前 LinkedList 事件队列上限，超限 poll() 丢弃最旧事件
+        "com/ss/android/ugc/aweme/experiment/AppLogCacheLimitOpt" to 64,
+        // Round 7 实证：MemoryThinTask.run 调 LX/1In3.setSkipCheckWhenDetached(true)，仅在 detached View 非主线程刷新时跳过抓堆栈与上报埋点
+        "com/ss/android/ugc/aweme/experiment/ThinMemorySafeViewSkipDetach" to 1,
+        // 与 keva_repo_preload_ab=1 配套，防止云端改成 0 使 LX/0946.LIZ() 失效（默认 1）
+        "com/ss/android/ugc/aweme/experiment/KevaDisablePreloadAB" to 1,
+        "com/ss/android/ugc/aweme/experiment/StartupECViewPreloadDowngradeAB" to STARTUP_EXTREME_FORCE_DOWNGRADE,
+        "com/ss/android/ugc/aweme/experiment/StartupIMViewPreloadDowngradeAB" to STARTUP_EXTREME_FORCE_DOWNGRADE,
+        "com/ss/android/ugc/aweme/experiment/StartupLiveViewPreloadDowngradeAB" to STARTUP_EXTREME_FORCE_DOWNGRADE,
+        "com/ss/android/ugc/aweme/experiment/StartupLynxPreloadDowngradeAB" to STARTUP_EXTREME_FORCE_DOWNGRADE,
+        "com/ss/android/ugc/aweme/experiment/CommentNitaOnSelectExtremeDowngradeAB" to STARTUP_EXTREME_FORCE_DOWNGRADE
+    )
 
     // AVExternalServiceImpl 回调字段缓存（零重复反射）
     private val fieldCache = ConcurrentHashMap<String, Any>()
@@ -76,6 +205,7 @@ object PerfTurboEngine {
         "com.ss.android.ugc.aweme.legoImp.task.InitNativeInvokeMonitorTask",
         "com.ss.android.ugc.aweme.legoImp.task.RegisterASMMonitorTask",
         "com.ss.android.ugc.aweme.legoImp.task.RheaTraceUploadTask",
+        "com.ss.android.ugc.aweme.legoImp.task.allProcessTask.SniperInitTask",
         "com.ss.android.ugc.aweme.legoImp.task.allProcessTask.SniperReportTask",
         "com.ss.android.ugc.aweme.legoImp.task.ReportXTask",
         "com.ss.android.ugc.aweme.legoImp.task.LocationStatusReportTask",
@@ -184,11 +314,19 @@ object PerfTurboEngine {
 
     private fun syncFlags(cfg: ModuleConfig) {
         val guard = cfg.leakGuardEnabled
+        val prevMemOpt = memOptEnabled
+        memOptEnabled = guard
         telemetryMuted = guard && cfg.disableTelemetryMonitors
         pitayaDisabled = guard && cfg.disablePitayaAndHeavyPreload
         adLuckyDisabled = guard && cfg.disableAdAndLuckyPreload
         ttWebDowngradeEnabled = guard && cfg.blockMiniAppPreload
         photoFullscreenEnabled = cfg.masterEnabled
+        if (prevMemOpt != guard && tpHelperClsRef != null) {
+            applyOrRestoreThreadPoolCaps(guard)
+        }
+        if (prevMemOpt != guard) {
+            applyOrRestoreHighThreadPoolTimeout(guard)
+        }
     }
 
     fun install(cl: ClassLoader) {
@@ -211,6 +349,7 @@ object PerfTurboEngine {
         if (hookAlogQuiet(cl)) hookedTelemetry++
         if (hookNativeAlogDisable(cl)) hookedTelemetry++
         if (hookEcgAndKevaThreadCap(cl)) hookedTelemetry++
+        hookedTelemetry += hookExtraTelemetrySdks(cl)
 
         PITAYA_AND_HEAVY_PRELOAD_TASKS.forEach { clsName ->
             if (hookTaskRun(cl, clsName, "端智能/重预载") { pitayaDisabled }) {
@@ -222,6 +361,21 @@ object PerfTurboEngine {
         if (hookGpuSuperResAndBenchDisable(cl)) hookedPitaya++
 
         val ttWebHooked = hookTTWebSdkDowngrade(cl)
+        val deadProcBlocked = hookDeadProcessLaunchInterceptors(cl)
+        val videoWindowTuned = hookVideoCacheAndPreloadWindow(cl)
+        val lynxPoolCapped = hookLynxQuickContextPoolCap(cl)
+        val tpStormCapped = hookThreadPoolStormCaps(cl)
+        val preRenderCapped = hookSearchVideoPreRenderPoolCap(cl)
+        val kevaPreloadGuarded = hookKevaPreloadSyncGuard(cl)
+        val coldBootAbGuarded = hookColdBootAbWriteGuard(cl)
+        val commentHighMemHooked = hookCommentHighMemoryReduce(cl)
+        val nitaDisableCacheHooked = hookNitaDisablePreCreateCache(cl)
+        val connectLeakGuarded = hookConnectManagerLeakOptGuard(cl)
+        val codecPoolCapped = hookMediaCodecPersistPoolCap(cl)
+        val kevaDumpBounded = hookKevaPreloadNamesDumpCap(cl)
+        val dplayerLeakFixed = hookDPlayerPreloadCacheLeakFix(cl)
+        val pinchLeakFixed = hookPinchVMLeakFix(cl)
+        val bdxPreloadBlocked = hookBdxWebViewPreloadDisable(cl)
 
         AD_AND_LUCKY_PRELOAD_TASKS.forEach { clsName ->
             if (hookTaskRun(cl, clsName, "广告/金币促活") { adLuckyDisabled }) {
@@ -249,9 +403,24 @@ object PerfTurboEngine {
         HostRuntime.log(
             LogLevel.INFO,
             "PERF",
-            "极致性能瘦身引擎（PerfTurbo v5.2.0）已挂载",
+            "性能优化与治理引擎（PerfTurbo v5.3.0）已挂载",
             "遥测/ALog $hookedTelemetry · 端智能/P2P $hookedPitaya · 广告/金币 $hookedAdLucky · " +
-                "静默插件/电商/定位 $hookedSilentPlugins · TTWeb降级=${if (ttWebHooked) "ON" else "OFF"} · " +
+                "静默插件/电商/定位 $hookedSilentPlugins · 死进程拦截 $deadProcBlocked · " +
+                "视频窗口限流=${if (videoWindowTuned) "ON" else "OFF"} · " +
+                "Lynx池限幅=${if (lynxPoolCapped) "ON" else "OFF"} · " +
+                "线程池收敛=${if (tpStormCapped) "ON" else "OFF"} · " +
+                "预渲染池限幅=${if (preRenderCapped) "ON" else "OFF"} · " +
+                "Keva预载防护=${if (kevaPreloadGuarded) "ON" else "OFF"} · " +
+                "AB写保护=${if (coldBootAbGuarded) "ON" else "OFF"} · " +
+                "评论区省内存=${if (commentHighMemHooked) "ON" else "OFF"} · " +
+                "Nita禁预建=${if (nitaDisableCacheHooked) "ON" else "OFF"} · " +
+                "ConnLeak护栏=${if (connectLeakGuarded) "ON" else "OFF"} · " +
+                "解码池限幅=${if (codecPoolCapped) "ON" else "OFF"} · " +
+                "Keva预载封顶=${if (kevaDumpBounded) "ON" else "OFF"} · " +
+                "DPlayer清缓存=${if (dplayerLeakFixed) "ON" else "OFF"} · " +
+                "Pinch解绑=${if (pinchLeakFixed) "ON" else "OFF"} · " +
+                "BDX预建拦截=${if (bdxPreloadBlocked) "ON" else "OFF"} · " +
+                "TTWeb降级=${if (ttWebHooked) "ON" else "OFF"} · " +
                 "搜索图文全屏=${if (photoFullscreenHooked) "ON" else "OFF"}"
         )
     }
@@ -316,9 +485,10 @@ object PerfTurboEngine {
     }
 
     /**
-     * 后台线程通过原生 Keva.getRepo(name, 1) 同步或关闭还原底层配置：
-     * - 开启时：压缩 alog_instance_settings、停采 monitor_downgrade、关 atrace、开 mem_ttweview_opt 与 signal_stack_madvise_opt=1；
-     * - 关闭时（仅在本模块曾写入过的前提下）：安全 erase 恢复宿主默认，绝不触碰排雷黑名单 4 键。
+     * 后台线程通过原生 Keva.getRepo(...) 同步或关闭还原底层配置：
+     * - telemetryMuted 管原有 5 项（alog_instance_settings / monitor_downgrade / monitor_switch_config / mem_low_opt / signal_stack_madvise_opt）；
+     * - memOptEnabled 管 Round 4/5/6/7 字节码实证的 20 项官方省内存/防泄漏/降预载开关（仅 41.5.0，独立持久化状态键避免误还原）。
+     *   注：X.1JEA.<init>/LJ() 与 SignalStackClassDexCacheOptTask.run 均对 ab_repo_cold_boot 严格使用单进程模式（mode=0），故必须走 getSingleRepo。
      */
     private fun patchOrRestoreDataKevaConfigsSafely(cl: ClassLoader): Int {
         val ctx = HostRuntime.appContext
@@ -326,11 +496,16 @@ object PerfTurboEngine {
             ctx?.getSharedPreferences(KEVA_PATCH_PREFS, android.content.Context.MODE_PRIVATE)
         }.getOrNull()
         val previouslyPatched = statePrefs?.getBoolean(KEY_KEVA_PATCHED, false) == true
+        val previouslyR4Patched = statePrefs?.getBoolean(KEY_R4_KEVA_PATCHED, false) == true
         val shouldPatch = telemetryMuted
+        val shouldPatchR4 = memOptEnabled && isDouyin41501()
+        val needTelemetryOp = shouldPatch || previouslyPatched
+        val needR4Op = shouldPatchR4 || previouslyR4Patched
 
-        if (!shouldPatch && !previouslyPatched) return 0
+        if (!needTelemetryOp && !needR4Op) return 0
 
         var count = 0
+        var r4Count = 0
         runCatching {
             val kevaCls = XposedHelpers.findClassIfExists(KEVA_CLASS, cl) ?: return 0
 
@@ -340,60 +515,123 @@ object PerfTurboEngine {
                 XposedHelpers.callStaticMethod(kevaCls, "getRepo", name)
             }.getOrNull()
 
-            if (shouldPatch) {
-                getRepo("alog_instance_settings")?.let { repo ->
-                    val minimalAlog =
-                        """{"instances":[{"name":"default","size_weight":1}],"total_size":1048576}"""
-                    XposedHelpers.callMethod(repo, "storeString", "instances_config", minimalAlog)
-                    count++
+            fun getSingleRepo(name: String): Any? = runCatching {
+                XposedHelpers.callStaticMethod(kevaCls, "getRepo", name)
+            }.recoverCatching {
+                XposedHelpers.callStaticMethod(kevaCls, "getRepo", name, 0)
+            }.getOrNull()
+
+            if (needTelemetryOp) {
+                if (shouldPatch) {
+                    getRepo("alog_instance_settings")?.let { repo ->
+                        val minimalAlog =
+                            """{"instances":[{"name":"default","size_weight":1}],"total_size":1048576}"""
+                        XposedHelpers.callMethod(repo, "storeString", "instances_config", minimalAlog)
+                        count++
+                    }
+                    getRepo("monitor_downgrade")?.let { repo ->
+                        val muteRule =
+                            """{"expire_time":4102444800000,"service_monitor":{"default":0},"other":{"default":0}}"""
+                        XposedHelpers.callMethod(repo, "storeString", "rule", muteRule)
+                        count++
+                    }
+                    getRepo("monitor_switch_config")?.let { repo ->
+                        XposedHelpers.callMethod(repo, "storeBoolean", "monitor_switch_config_atrace_flag", false)
+                        count++
+                    }
+                    getRepo("mem_low_opt")?.let { repo ->
+                        XposedHelpers.callMethod(repo, "storeBoolean", "mem_ttweview_opt", true)
+                        count++
+                    }
+                    // 安全白名单键：SignalStackOpt（SignalStackClassDexCacheOptTask 实证单参 Keva.getRepo("ab_repo_cold_boot")，严禁触碰黑名单 4 键）
+                    getSingleRepo(COLD_BOOT_REPO_NAME)?.let { repo ->
+                        XposedHelpers.callMethod(repo, "storeInt", "signal_stack_madvise_opt", 1)
+                        count++
+                    }
+                    if (count > 0) {
+                        statePrefs?.edit()?.putBoolean(KEY_KEVA_PATCHED, true)?.apply()
+                    }
+                } else {
+                    // 开关由开→关并重启后还原已写入键
+                    getRepo("alog_instance_settings")?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "instances_config") }
+                        count++
+                    }
+                    getRepo("monitor_downgrade")?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "rule") }
+                        count++
+                    }
+                    getRepo("monitor_switch_config")?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "monitor_switch_config_atrace_flag") }
+                        count++
+                    }
+                    getRepo("mem_low_opt")?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "mem_ttweview_opt") }
+                        count++
+                    }
+                    getSingleRepo(COLD_BOOT_REPO_NAME)?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "signal_stack_madvise_opt") }
+                        count++
+                    }
+                    statePrefs?.edit()?.putBoolean(KEY_KEVA_PATCHED, false)?.apply()
                 }
-                getRepo("monitor_downgrade")?.let { repo ->
-                    val muteRule =
-                        """{"expire_time":4102444800000,"service_monitor":{"default":0},"other":{"default":0}}"""
-                    XposedHelpers.callMethod(repo, "storeString", "rule", muteRule)
-                    count++
+            }
+
+            if (needR4Op) {
+                if (shouldPatchR4) {
+                    // X.1JEA.<init>/LJ() 严格使用单进程 Keva.getRepo("ab_repo_cold_boot") / getRepoSync(..., 0)
+                    getSingleRepo(COLD_BOOT_REPO_NAME)?.let { repo ->
+                        // 清理旧版曾误写入的已回退竞态键（幂等）
+                        runCatching { XposedHelpers.callMethod(repo, "erase", REVERTED_PRELOAD_MSG_RECYCLE_KEY) }
+                        R4_COLD_BOOT_BOOL_KEYS.forEach { (key, value) ->
+                            runCatching {
+                                XposedHelpers.callMethod(repo, "storeBoolean", key, value)
+                                r4Count++
+                            }
+                        }
+                        R4_COLD_BOOT_INT_KEYS.forEach { (key, value) ->
+                            runCatching {
+                                XposedHelpers.callMethod(repo, "storeInt", key, value)
+                                r4Count++
+                            }
+                        }
+                    }
+                    // SharePreferencePreloadTask.run 与 LX/0946.LIZ 均用单参 Keva.getRepo("keva_preload_names_")
+                    getSingleRepo("keva_preload_names_")?.let { repo ->
+                        runCatching {
+                            XposedHelpers.callMethod(
+                                repo,
+                                "storeInt",
+                                "keva_repo_preload_ab",
+                                KEVA_REPO_PRELOAD_AB_DISABLE_LEGACY_PRELOAD
+                            )
+                            r4Count++
+                        }
+                    }
+                    if (r4Count > 0) {
+                        statePrefs?.edit()?.putBoolean(KEY_R4_KEVA_PATCHED, true)?.apply()
+                    }
+                } else {
+                    getSingleRepo(COLD_BOOT_REPO_NAME)?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", REVERTED_PRELOAD_MSG_RECYCLE_KEY) }
+                        R4_COLD_BOOT_BOOL_KEYS.keys.forEach { key ->
+                            runCatching { XposedHelpers.callMethod(repo, "erase", key) }
+                            r4Count++
+                        }
+                        R4_COLD_BOOT_INT_KEYS.keys.forEach { key ->
+                            runCatching { XposedHelpers.callMethod(repo, "erase", key) }
+                            r4Count++
+                        }
+                    }
+                    getSingleRepo("keva_preload_names_")?.let { repo ->
+                        runCatching { XposedHelpers.callMethod(repo, "erase", "keva_repo_preload_ab") }
+                        r4Count++
+                    }
+                    statePrefs?.edit()?.putBoolean(KEY_R4_KEVA_PATCHED, false)?.apply()
                 }
-                getRepo("monitor_switch_config")?.let { repo ->
-                    XposedHelpers.callMethod(repo, "storeBoolean", "monitor_switch_config_atrace_flag", false)
-                    count++
-                }
-                getRepo("mem_low_opt")?.let { repo ->
-                    XposedHelpers.callMethod(repo, "storeBoolean", "mem_ttweview_opt", true)
-                    count++
-                }
-                // 安全白名单键：SignalStackOpt（严禁触碰 render_node_memory_opt 等 4 个黑名单键）
-                getRepo("ab_repo_cold_boot")?.let { repo ->
-                    XposedHelpers.callMethod(repo, "storeInt", "signal_stack_madvise_opt", 1)
-                    count++
-                }
-                if (count > 0) {
-                    statePrefs?.edit()?.putBoolean(KEY_KEVA_PATCHED, true)?.apply()
-                }
-            } else {
-                // 开关由开→关并重启后还原已写入键
-                getRepo("alog_instance_settings")?.let { repo ->
-                    runCatching { XposedHelpers.callMethod(repo, "erase", "instances_config") }
-                    count++
-                }
-                getRepo("monitor_downgrade")?.let { repo ->
-                    runCatching { XposedHelpers.callMethod(repo, "erase", "rule") }
-                    count++
-                }
-                getRepo("monitor_switch_config")?.let { repo ->
-                    runCatching { XposedHelpers.callMethod(repo, "erase", "monitor_switch_config_atrace_flag") }
-                    count++
-                }
-                getRepo("mem_low_opt")?.let { repo ->
-                    runCatching { XposedHelpers.callMethod(repo, "erase", "mem_ttweview_opt") }
-                    count++
-                }
-                getRepo("ab_repo_cold_boot")?.let { repo ->
-                    runCatching { XposedHelpers.callMethod(repo, "erase", "signal_stack_madvise_opt") }
-                    count++
-                }
-                statePrefs?.edit()?.putBoolean(KEY_KEVA_PATCHED, false)?.apply()
             }
         }
+        val totalCount = count + r4Count
         if (count > 0) {
             HostRuntime.log(
                 LogLevel.INFO,
@@ -401,7 +639,14 @@ object PerfTurboEngine {
                 if (shouldPatch) "Keva 底层参数后台同步完成 ($count 项)" else "Keva 底层参数已按开关关闭还原 ($count 项)"
             )
         }
-        return count
+        if (r4Count > 0) {
+            HostRuntime.log(
+                LogLevel.INFO,
+                "PERF",
+                if (shouldPatchR4) "官方低内存 AB 参数后台同步完成 ($r4Count 项)" else "官方低内存 AB 参数已按开关关闭还原 ($r4Count 项)"
+            )
+        }
+        return totalCount
     }
 
     /**
@@ -491,7 +736,7 @@ object PerfTurboEngine {
     }
 
     /**
-     * 斩断财经私藏端智能 JS 引擎 caijing_pay_intelligence（释放 QuickJS/PrimJS Heap），
+     * 停用财经端智能 JS 引擎 caijing_pay_intelligence（释放 QuickJS/PrimJS Heap），
      * 绝不触碰支付主链路。
      */
     private fun hookCaijingPitayaDisable(cl: ClassLoader): Boolean {
@@ -895,7 +1140,7 @@ object PerfTurboEngine {
                 }).also { if (it.isNotEmpty()) count++ }
             }
         }
-        // v3.5.0：斩断 Fresco 图片超分 libbmf_hydra_lite.so 加载（返回 false 安全回退普通图片显示）
+        // v3.5.0：停用 Fresco 图片超分 libbmf_hydra_lite.so 加载（返回 false 安全回退普通图片显示）
         runCatching {
             val bmfSrCls = XposedHelpers.findClassIfExists(FRESCO_BMF_JNI_SR, cl) ?: return@runCatching
             val loadM = XposedHelpers.findMethodExactIfExists(bmfSrCls, "loadBmfHydraLiteSo") ?: return@runCatching
@@ -1143,7 +1388,7 @@ object PerfTurboEngine {
                         if (!pitayaDisabled) return
                         applySafeDefaultReturn(param)
                         if (name == "tryLoadP2pPluginInternal" || name == "startPcdn") {
-                            HostRuntime.recordPerfTaskBlocked("[P2P/PCDN斩断] AVMDLDataLoader.$name")
+                            HostRuntime.recordPerfTaskBlocked("[禁P2P/PCDN] AVMDLDataLoader.$name")
                         }
                     }
                 })
@@ -1275,6 +1520,80 @@ object PerfTurboEngine {
         }.getOrDefault(false)
     }
 
+    /**
+     * 经过字节码与调用方实证的零崩溃 Java 层监控 SDK 阻断：
+     * - CompactDiskMonitor/IOMonitor/MethodDiscover/NativeCoverageJni/NativeResourceHandler 严禁在 C 层盲拦 dlopen，
+     *   统一在 Java 入口处短路返回（并在 41.5.0 下抢在 <clinit> 前拦截启动入口）。
+     * - 绝不触碰 CoffeeNative（被 coffee.json.NativeBridge.<clinit> 依赖用于 JSON 解析）与 BDLocationBridge。
+     */
+    private fun hookExtraTelemetrySdks(cl: ClassLoader): Int {
+        var count = 0
+        val targets = listOf(
+            "com.bytedance.ies.ugc.disktracing.CompactDiskMonitor" to listOf("start", "startNewWatching", "initNewFileMonitor"),
+            "com.bytedance.ies.ugc.disktracing.IOMonitor" to listOf("init", "startIOMonitoring", "nativeIOInit", "nativeStartIOMonitoring"),
+            "com.bytedance.nativecoverage.internal.NativeCoverageJni" to listOf("nativeInit", "nativeStartSoLoadMonitor"),
+            "com.bytedance.method_discover.MethodDiscover" to listOf("init", "quickInit", "startHookAndLog", "dumpAllExecutedMethodSorted"),
+            "com.bytedance.badger.collect.impl.manager.NativeLogManager" to listOf("ensureLoaded"),
+            "com.bytedance.android.sniper.NativeResourceHandler" to listOf("start"),
+            "com.bytedance.jarvis.core.Jarvis" to listOf("init"),
+            "com.bytedance.monitor.collector.PerfMonitorManager" to listOf("loadLibrary")
+        )
+        for ((clsName, methods) in targets) {
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                val simple = cls.simpleName
+                var hookedAny = false
+                for (m in methods) {
+                    val hooks = XposedBridge.hookAllMethods(cls, m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!telemetryMuted) return
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[监控SDK阻断] $simple.$m")
+                        }
+                    })
+                    if (hooks.isNotEmpty()) hookedAny = true
+                }
+                if (hookedAny) count++
+            }
+        }
+        if (isDouyin41501()) {
+            // 在 X.0BvD.LIZIZ 中仅阻断 monitorcollector-lib（返回 false，杜绝 fallback LIZJ 解压 IO）
+            runCatching {
+                val bvCls = XposedHelpers.findClassIfExists("X.0BvD", cl) ?: return@runCatching
+                val hooks = XposedBridge.hookAllMethods(bvCls, "LIZIZ", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!telemetryMuted) return
+                        val libName = param.args?.getOrNull(1) as? String ?: return
+                        if (libName == "monitorcollector-lib") {
+                            param.result = false
+                            HostRuntime.recordPerfTaskBlocked("[监控SO阻断] X.0BvD.LIZIZ(monitorcollector-lib)")
+                        }
+                    }
+                })
+                if (hooks.isNotEmpty()) count++
+            }
+            // 抢在 CompactDiskMonitor.<clinit> 与 MethodDiscover.<clinit> 加载 .so / 开 DB 之前阻断启动器
+            listOf(
+                "X.1LRu" to "run",
+                "com.aweme.storage.FileCacheManagerServiceImpl" to "LJJJI",
+                "X.1Zwt" to "LIZIZ"
+            ).forEach { (clsName, mName) ->
+                runCatching {
+                    val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                    val hooks = XposedBridge.hookAllMethods(cls, mName, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!telemetryMuted) return
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[监控初始化阻断] ${cls.simpleName}.$mName")
+                        }
+                    })
+                    if (hooks.isNotEmpty()) count++
+                }
+            }
+        }
+        return count
+    }
+
     private fun hookNativeAlogDisable(cl: ClassLoader): Boolean {
         return runCatching {
             val cls = XposedHelpers.findClassIfExists(NATIVE_ALOG_CLASS, cl) ?: return false
@@ -1327,6 +1646,1259 @@ object PerfTurboEngine {
             }
         }
         return count
+    }
+
+    /**
+     * 主进程死进程发起方三层拦截（:diskclean / :push / :pushservice / :smp / :bm / :miniapp* 静默预加载）：
+     * 100% 放行 DBgPlayService、:ttplayer 及用户主动打开的小程序页面。
+     */
+    private fun hookDeadProcessLaunchInterceptors(cl: ClassLoader): Int {
+        var count = 0
+        val is41501 = HostRuntime.getHostVersionCode() == DOUYIN_41_5_0_VER_CODE
+
+        // 1. :diskclean 发起方拦截
+        val diskCleanMethods = listOf(
+            "com.ss.android.ugc.aweme.legoImp.task.StorageTask" to "run",
+            "com.aweme.storage.FileCacheManager" to "LJIIJJI",
+            "com.aweme.storage.FileCacheManager" to "LJIILIIL",
+            "com.aweme.storage.CompatJobService" to "LIZ"
+        )
+        for ((clsName, mName) in diskCleanMethods) {
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                val hooks = XposedBridge.hookAllMethods(cls, mName, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        applySafeDefaultReturn(param)
+                        HostRuntime.recordPerfTaskBlocked("[禁后台磁盘清理进程] ${cls.simpleName}.$mName")
+                    }
+                })
+                if (hooks.isNotEmpty()) count++
+            }
+        }
+
+        // 2. :push / :pushservice / :smp 发起方拦截
+        runCatching {
+            val allianceCls = XposedHelpers.findClassIfExists(
+                "com.bytedance.alliance.core.AllianceServiceImpl",
+                cl
+            ) ?: return@runCatching
+            val hooks = XposedBridge.hookAllMethods(allianceCls, "onMainProcessStart", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!pitayaDisabled) return
+                    applySafeDefaultReturn(param)
+                    HostRuntime.recordPerfTaskBlocked("[禁Push互保] AllianceServiceImpl.onMainProcessStart")
+                }
+            })
+            if (hooks.isNotEmpty()) count++
+        }
+
+        if (is41501) {
+            listOf(
+                "X.0D8P" to "LJJIJL",
+                "X.0D6R" to "LJJIJL",
+                "X.0C9i" to "run"
+            ).forEach { (clsName, mName) ->
+                runCatching {
+                    val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                    val hooks = XposedBridge.hookAllMethods(cls, mName, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!pitayaDisabled) return
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[禁Push保活] $clsName.$mName")
+                        }
+                    })
+                    if (hooks.isNotEmpty()) count++
+                }
+            }
+            runCatching {
+                val d1pCls = XposedHelpers.findClassIfExists("X.0D1p", cl) ?: return@runCatching
+                val hooks = XposedBridge.hookAllMethods(d1pCls, "LIZ", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        val procEnumName = param.args?.firstOrNull()?.toString() ?: return
+                        if (procEnumName.contains("PUSH", ignoreCase = true) ||
+                            procEnumName.contains("SMP", ignoreCase = true)
+                        ) {
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[禁Push/SMP拉起] X.0D1p.LIZ($procEnumName)")
+                        }
+                    }
+                })
+                if (hooks.isNotEmpty()) count++
+            }
+            // 3. :bm 基准测速进程发起方拦截
+            listOf(
+                "X.1h1d" to "LIZ",
+                "com.ss.android.ugc.aweme.benchmark.BenchmarkInitRequest" to "request"
+            ).forEach { (clsName, mName) ->
+                runCatching {
+                    val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                    val hooks = XposedBridge.hookAllMethods(cls, mName, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (!pitayaDisabled) return
+                            applySafeDefaultReturn(param)
+                            HostRuntime.recordPerfTaskBlocked("[禁Benchmark拉起] ${cls.simpleName}.$mName")
+                        }
+                    })
+                    if (hooks.isNotEmpty()) count++
+                }
+            }
+        }
+
+        // 4. :miniapp* 静默预加载 Task 拦截（放行用户主动启动的小程序）
+        runCatching {
+            val miniPreloadCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.legoImp.task.MiniAppPreloadProcessTask",
+                cl
+            ) ?: return@runCatching
+            val hooks = XposedBridge.hookAllMethods(miniPreloadCls, "run", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!pitayaDisabled) return
+                    applySafeDefaultReturn(param)
+                    HostRuntime.recordMiniAppPreloadBlocked("已拦截主进程 MiniAppPreloadProcessTask 静默预加载")
+                }
+            })
+            if (hooks.isNotEmpty()) count++
+        }
+
+        // 5. ContextImpl.bindService / startService 出口精准拦截非用户显式操作的后台进程拉起
+        val blockedTargetServices = setOf(
+            "com.aweme.storage.CompatJobService",
+            "com.aweme.storage.JobService",
+            "com.aweme.storage.EnlargeJobService",
+            "com.aweme.storage.EnlargeCompatJobService",
+            "com.ss.android.ugc.aweme.storage.service.ExtendSystemCleanService",
+            "com.oplus.phonemanager.appselfclean.service.AppSelfCleanService",
+            "com.ss.android.message.PushJobService",
+            "com.ss.android.message.NotifyService",
+            "com.ss.android.message.log.LogService",
+            "com.ss.android.ugc.aweme.process.KeepPushLaunchService",
+            "com.ss.android.newmedia.redbadge.RedBadgePushProcessService",
+            "com.xiaomi.push.service.XMPushService",
+            "com.xiaomi.push.service.XMJobService",
+            "com.taobao.accs.internal.AccsJobService",
+            "com.taobao.accs.ChannelService",
+            "com.taobao.accs.ChannelService\$KernelService",
+            "com.bytedance.sdk.account.sync.AccountSyncService",
+            "com.ss.android.ugc.aweme.legoImp.task.appkiller.push.BackgroundPushService",
+            "com.ss.android.ugc.aweme.legoImp.task.appkiller.push.BackgroundPushV2Service",
+            "com.ss.android.ugc.aweme.legoImp.task.appkiller.RestartApplicationService",
+            "com.ss.android.ugc.aweme.legoImp.task.appkiller.RestartApplicationV2Service",
+            "com.ss.android.ugc.aweme.impl.ListenMainProcessService",
+            "com.bytedance.common.process.service.CrossProcessServiceForPush",
+            "com.bytedance.common.process.service.CrossProcessServiceForPushService",
+            "com.bytedance.common.process.service.CrossProcessServiceForSmp",
+            "com.bytedance.push.alliance.DsProcessService",
+            "com.benchmark.BenchmarkService",
+            "com.benchmark.collection.service.ByteBenchService"
+        )
+        val blockedJobServices = setOf(
+            "com.aweme.storage.CompatJobService",
+            "com.aweme.storage.EnlargeCompatJobService",
+            "com.taobao.accs.internal.AccsJobService",
+            "com.ss.android.message.PushJobService",
+            "com.xiaomi.push.service.XMJobService"
+        )
+        val diskCleanJobId = 0x123451
+
+        // 5.1 主进程侧同步阻断存储清理组件（严格区分 JobService 子类与普通 Service 子类）
+        listOf(
+            "com.aweme.storage.CompatJobService",
+            "com.aweme.storage.EnlargeCompatJobService"
+        ).forEach { jobClsName ->
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(jobClsName, cl) ?: return@runCatching
+                XposedBridge.hookAllMethods(cls, "onStartJob", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        param.result = false
+                        HostRuntime.recordPerfTaskBlocked("[禁后台磁盘清理Job] ${cls.simpleName}.onStartJob")
+                    }
+                }).also { if (it.isNotEmpty()) count++ }
+                XposedBridge.hookAllMethods(cls, "onStopJob", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        param.result = false
+                    }
+                })
+            }
+        }
+        listOf(
+            "com.aweme.storage.JobService",
+            "com.aweme.storage.EnlargeJobService",
+            "com.oplus.phonemanager.appselfclean.service.AppSelfCleanService"
+        ).forEach { svcClsName ->
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(svcClsName, cl) ?: return@runCatching
+                XposedBridge.hookAllMethods(cls, "onCreate", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!pitayaDisabled) return
+                        (param.thisObject as? android.app.Service)?.let { svc ->
+                            runCatching { svc.stopSelf() }
+                        }
+                        param.result = null
+                        HostRuntime.recordPerfTaskBlocked("[禁后台磁盘清理服务] ${cls.simpleName}.onCreate")
+                    }
+                }).also { if (it.isNotEmpty()) count++ }
+            }
+        }
+
+        // 5.2 主进程侧拦截 JobScheduler.schedule / enqueue，杜绝持久化清理与推送 Job 反复登记
+        runCatching {
+            val runtimeSchedulerCls = runCatching {
+                HostRuntime.appContext?.getSystemService(Context.JOB_SCHEDULER_SERVICE)?.javaClass
+            }.getOrNull()
+            val jsImplCls = runtimeSchedulerCls
+                ?: XposedHelpers.findClassIfExists("android.app.JobSchedulerImpl", cl)
+                ?: XposedHelpers.findClassIfExists("android.app.JobSchedulerImpl", null)
+                ?: return@runCatching
+            val jobHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!pitayaDisabled) return
+                    val info = param.args?.firstOrNull { it is JobInfo } as? JobInfo ?: return
+                    val svcName = info.service?.className ?: ""
+                    if (svcName.contains("DBgPlayService") || svcName.contains("ttplayer", ignoreCase = true)) {
+                        return
+                    }
+                    if (info.id == diskCleanJobId || svcName in blockedJobServices) {
+                        param.result = JobScheduler.RESULT_SUCCESS
+                        HostRuntime.recordPerfTaskBlocked("[禁注册后台Job] ${svcName.substringAfterLast('.')}#${info.id}")
+                    }
+                }
+            }
+            listOf("schedule", "enqueue").forEach { m ->
+                XposedBridge.hookAllMethods(jsImplCls, m, jobHook).also {
+                    if (it.isNotEmpty()) count++
+                }
+            }
+        }
+
+        // 5.3 启动后异步取消历史已登记的被治理 PendingJob（不触碰 OriginalSoundUploadService 等业务任务）
+        Thread({
+            runCatching {
+                val ctx = HostRuntime.appContext ?: return@runCatching
+                val scheduler = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return@runCatching
+                val jobs = scheduler.allPendingJobs ?: return@runCatching
+                var cancelled = 0
+                for (job in jobs) {
+                    val svcName = job.service?.className ?: ""
+                    if (svcName.contains("DBgPlayService") || svcName.contains("ttplayer", ignoreCase = true)) {
+                        continue
+                    }
+                    if (job.id == diskCleanJobId || svcName in blockedJobServices) {
+                        runCatching {
+                            scheduler.cancel(job.id)
+                            cancelled++
+                        }
+                    }
+                }
+                if (cancelled > 0) {
+                    HostRuntime.log(
+                        LogLevel.HIT,
+                        "PERF",
+                        "已取消历史残留后台定时任务",
+                        "cancelled=$cancelled"
+                    )
+                }
+            }
+        }, "DyClean-JobClean").apply {
+            isDaemon = true
+            start()
+        }
+        runCatching {
+            val ctxImplCls = XposedHelpers.findClassIfExists("android.app.ContextImpl", cl)
+                ?: Class.forName("android.app.ContextImpl")
+            val interceptHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!pitayaDisabled) return
+                    val intent = param.args?.firstOrNull { it is Intent } as? Intent ?: return
+                    val comp: ComponentName = intent.component ?: return
+                    val clsName = comp.className
+                    // 100% 放行后台听声 DBgPlayService、播放器及用户显式打开的小程序
+                    if (clsName.contains("DBgPlayService") ||
+                        clsName.contains("ttplayer", ignoreCase = true)
+                    ) {
+                        return
+                    }
+                    val isBlockedTarget = clsName in blockedTargetServices ||
+                        clsName.startsWith("com.bytedance.alliance.") ||
+                        clsName.contains("MiniAppPreload", ignoreCase = true) ||
+                        clsName.contains("BdpHostPreload", ignoreCase = true)
+                    if (!isBlockedTarget) return
+
+                    val method = param.method as? Method ?: return
+                    param.result = when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        else -> null // ComponentName? for startService / startForegroundService
+                    }
+                    HostRuntime.recordPerfTaskBlocked("[禁后台拉起] ${clsName.substringAfterLast('.')}")
+                }
+            }
+            listOf("startService", "startForegroundService", "bindService", "bindServiceCommon").forEach { m ->
+                XposedBridge.hookAllMethods(ctxImplCls, m, interceptHook).also {
+                    if (it.isNotEmpty()) count++
+                }
+            }
+        }
+        return count
+    }
+
+    /**
+     * 温和收紧 TTVideoEngine / AVMDLDataLoader / EnginePreloader 真正生效的缓存与队列上限（严禁触碰 4 个黑名单键）。
+     * Round 3/复核 汇编实证纠偏（libavmdlv2.so 0x5ff8c + 0x1f58c0 + 0x22c4e0 + X.0Ebq.<init>）：
+     * - key=1 / key=0x1d19(7449) (X.0Ebq.LIZ -> +0x790)：main_cache_max_size（默认 300MB），仅封顶 128MB，绝不放大 <=0；
+     * - key=2 (X.0Ebq.LIZJ -> +0x10)：open_timeout_sec（MDLVcnDownloaderV3::config 0x9e2cc 乘 1000），严禁误压到 2；
+     * - key=3 (X.0Ebq.LIZIZ -> +0x14)：rw_timeout_sec（0x942d8 / 0x22c7dc），严禁误压到 2；
+     * - key=7 / key=8 在 v2 0x5ff8c 直接返回 -1 被忽略，移除冗余死分支；
+     * - key=0x66(102) (X.0Ebq.LJIJJ -> +0x50)：preload_parallel_num（默认 1），仅 >2 时封顶 2，不动正常默认值；
+     * - key=0x1ce0 (X.0Ebq.LLIILII -> +0x48)：MDLRingBufferPool / MDLN80PreIOManager buffer 大小（默认 8192），防 AB 拉爆；
+     * - key=0x1d0f (X.0Ebq.LLLLL -> +0x418)：队列上限（0x777bc 默认 20），防 AB 拉爆；
+     * - 真正的预加载并发/排队上限位于 X.0Ebp.LJJLI() 读取的 LJ.LIZJ (默认 4) / LIZLLL.LIZJ (默认 20)。
+     */
+    private fun hookVideoCacheAndPreloadWindow(cl: ClassLoader): Boolean {
+        var hooked = false
+        val is41501 = HostRuntime.getHostVersionCode() == DOUYIN_41_5_0_VER_CODE
+        val maxCacheCapBytes = 128 * 1024 * 1024 // 128 MB（原默认 300 MB）
+
+        fun capConfigObject(cfgObj: Any) {
+            runCatching {
+                val curCache = XposedHelpers.getIntField(cfgObj, "LIZ")
+                if (curCache > maxCacheCapBytes) {
+                    XposedHelpers.setIntField(cfgObj, "LIZ", maxCacheCapBytes)
+                }
+                val preloadParallel = XposedHelpers.getIntField(cfgObj, "LJIJJ")
+                if (preloadParallel > MAX_MDL_PRELOAD_PARALLEL_NUM) {
+                    XposedHelpers.setIntField(cfgObj, "LJIJJ", MAX_MDL_PRELOAD_PARALLEL_NUM)
+                }
+                val ringBuf = XposedHelpers.getIntField(cfgObj, "LLIILII")
+                if (ringBuf > MAX_MDL_RING_BUFFER_SIZE) {
+                    XposedHelpers.setIntField(cfgObj, "LLIILII", MAX_MDL_RING_BUFFER_SIZE)
+                }
+                val queueLimit = XposedHelpers.getIntField(cfgObj, "LLLLL")
+                if (queueLimit > MAX_MDL_QUEUE_LIMIT) {
+                    XposedHelpers.setIntField(cfgObj, "LLLLL", MAX_MDL_QUEUE_LIMIT)
+                }
+            }
+        }
+
+        if (is41501) {
+            runCatching {
+                val cfgCls = XposedHelpers.findClassIfExists("X.0Ebq", cl) ?: return@runCatching
+                XposedBridge.hookAllConstructors(cfgCls, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject ?: return
+                        capConfigObject(inst)
+                    }
+                })
+                hooked = true
+            }
+
+            // 字节码实证 X.0Ebp.LJJLI() 设置 execute_preload_task_max_count (LJ.LIZJ, 默认 4) 与 add_preload_task_max_count (LIZLLL.LIZJ, 默认 20)
+            runCatching {
+                val ebpCls = XposedHelpers.findClassIfExists("X.0Ebp", cl) ?: return@runCatching
+                val m = XposedHelpers.findMethodExactIfExists(ebpCls, "LJJLI") ?: return@runCatching
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject ?: return
+                        runCatching {
+                            val execQ = XposedHelpers.getObjectField(inst, "LJ") ?: return@runCatching
+                            val curExec = XposedHelpers.getLongField(execQ, "LIZJ")
+                            if (curExec > MAX_PRELOAD_EXEC_COUNT) {
+                                XposedHelpers.setLongField(execQ, "LIZJ", MAX_PRELOAD_EXEC_COUNT)
+                            }
+                        }
+                        runCatching {
+                            val addQ = XposedHelpers.getObjectField(inst, "LIZLLL") ?: return@runCatching
+                            val curAdd = XposedHelpers.getLongField(addQ, "LIZJ")
+                            if (curAdd > MAX_PRELOAD_ADD_COUNT) {
+                                XposedHelpers.setLongField(addQ, "LIZJ", MAX_PRELOAD_ADD_COUNT)
+                            }
+                        }
+                    }
+                })
+                hooked = true
+            }
+
+            // 字节码实证 EnginePreloader.LJJIIJ (LJLZ) 与 LJJIIJZLJL (LJLLILLLL) 为零淘汰 ConcurrentHashMap
+            runCatching {
+                val epCls = XposedHelpers.findClassIfExists(ENGINE_PRELOADER_CLS, cl) ?: return@runCatching
+                val makeTrimHook = { fieldName: String ->
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val inst = param.thisObject ?: return
+                            if (enginePreloaderRef?.get() !== inst) {
+                                enginePreloaderRef = WeakReference(inst)
+                            }
+                            val model = param.args?.firstOrNull()
+                            val keepKey = if (model != null) {
+                                runCatching { XposedHelpers.callMethod(model, "LJJJJLL") }.getOrNull()
+                            } else null
+                            val map = runCatching {
+                                XposedHelpers.getObjectField(inst, fieldName) as? ConcurrentHashMap<*, *>
+                            }.getOrNull() ?: return
+                            trimConcurrentMapBounded(
+                                map,
+                                maxSize = MAX_PRELOADER_MAP_HIGH,
+                                targetSize = MAX_PRELOADER_MAP_TARGET,
+                                keepKey = keepKey
+                            )
+                        }
+                    }
+                }
+                XposedBridge.hookAllMethods(epCls, "LJLZ", makeTrimHook("LJJIIJ"))
+                XposedBridge.hookAllMethods(epCls, "LJLLILLLL", makeTrimHook("LJJIIJZLJL"))
+                hooked = true
+            }
+        }
+
+        runCatching {
+            val mdlCls = XposedHelpers.findClassIfExists(AVMDL_LOADER, cl) ?: return@runCatching
+            val cfgHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val cfgObj = param.args?.firstOrNull() ?: return
+                    if (is41501 && cfgObj.javaClass.name == "X.0Ebq") {
+                        capConfigObject(cfgObj)
+                    }
+                }
+            }
+            XposedBridge.hookAllMethods(mdlCls, "setConfigure", cfgHook)
+            // 字节码实证 startInternal(J) 直接调用 setConfigureInternal(X.0Ebq)，补充拦截防绕过
+            XposedBridge.hookAllMethods(mdlCls, "setConfigureInternal", cfgHook)
+            XposedBridge.hookAllMethods(mdlCls, "setIntValue", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args?.getOrNull(0) as? Int ?: return
+                    val value = param.args?.getOrNull(1) as? Int ?: return
+                    if ((key == MDL_KEY_MAX_CACHE_SIZE || key == MDL_KEY_MAX_CACHE_SIZE_ALT) && value > maxCacheCapBytes) {
+                        param.args[1] = maxCacheCapBytes
+                    } else if (key == MDL_KEY_PRELOAD_PARALLEL_NUM && value > MAX_MDL_PRELOAD_PARALLEL_NUM) {
+                        param.args[1] = MAX_MDL_PRELOAD_PARALLEL_NUM
+                    } else if (key == MDL_KEY_RING_BUFFER_SIZE && value > MAX_MDL_RING_BUFFER_SIZE) {
+                        param.args[1] = MAX_MDL_RING_BUFFER_SIZE
+                    } else if (key == MDL_KEY_QUEUE_LIMIT && value > MAX_MDL_QUEUE_LIMIT) {
+                        param.args[1] = MAX_MDL_QUEUE_LIMIT
+                    }
+                }
+            })
+            hooked = true
+        }
+        return hooked
+    }
+
+    /**
+     * 纯内存收敛 Lynx QuickJS 全局 Context 预热池大小（原默认 5 -> 2，绝不修改持久化本地 env）。
+     * 实证依据（liblynx.so + classes39.dex）：
+     * - LynxEnv::GetGlobalQuickContextPoolSize(5) 读 Key=0x29 ("global_quick_context_pool_size", EnvType=1)；
+     * - LynxEnv::DisableAppServiceFactoryCache() 默认值本身为 true，无需改动；
+     * - LynxEnv.prepareLynxGlobalPoolByContextType(1, -1) 按默认池大小预创建 QuickJS Context。
+     */
+    private fun hookLynxQuickContextPoolCap(cl: ClassLoader): Boolean {
+        var hooked = false
+        runCatching {
+            val lynxCls = XposedHelpers.findClassIfExists(LYNX_ENV_CLS, cl) ?: return@runCatching
+            // 复核修复：改用 afterHookedMethod，仅在未配置/非法/<0/>2 时封顶为 "2"，绝不把宿主已配置的 "0" 或 "1" 反向放大为 "2"。
+            XposedHelpers.findMethodExactIfExists(
+                lynxCls,
+                "getStringFromExternalEnv",
+                String::class.java
+            )?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val key = param.args?.firstOrNull() as? String ?: return
+                        if (key != "global_quick_context_pool_size") return
+                        val orig = param.result as? String
+                        val parsed = orig?.trim()?.toIntOrNull()
+                        if (parsed == null || parsed < 0 || parsed > MAX_LYNX_QUICK_CTX_POOL_SIZE) {
+                            param.result = MAX_LYNX_QUICK_CTX_POOL_SIZE.toString()
+                        }
+                    }
+                })
+                hooked = true
+            }
+            // liblynx.so 0x329b14 实证：ctxType == 1 && poolSize <= 0 时调用 GetGlobalQuickContextPoolSize(5)；
+            // 此处先查询外部有效值：0 直接跳过 JNI（防 C++ 回退默认 5），1..2 保留原值，其余封顶 2。
+            XposedHelpers.findMethodExactIfExists(
+                lynxCls,
+                "prepareLynxGlobalPoolByContextType",
+                java.lang.Integer.TYPE,
+                java.lang.Integer.TYPE
+            )?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val ctxType = param.args?.getOrNull(0) as? Int ?: return
+                        val poolSize = param.args?.getOrNull(1) as? Int ?: return
+                        if (ctxType != 1) return
+                        if (poolSize > MAX_LYNX_QUICK_CTX_POOL_SIZE) {
+                            param.args[1] = MAX_LYNX_QUICK_CTX_POOL_SIZE
+                        } else if (poolSize <= 0) {
+                            val extVal = runCatching {
+                                XposedHelpers.callStaticMethod(
+                                    lynxCls,
+                                    "getStringFromExternalEnv",
+                                    "global_quick_context_pool_size"
+                                ) as? String
+                            }.getOrNull()?.trim()?.toIntOrNull()
+                            when {
+                                extVal == 0 -> param.result = null
+                                extVal != null && extVal in 1..MAX_LYNX_QUICK_CTX_POOL_SIZE -> param.args[1] = extVal
+                                else -> param.args[1] = MAX_LYNX_QUICK_CTX_POOL_SIZE
+                            }
+                        }
+                    }
+                })
+                hooked = true
+            }
+        }
+        return hooked
+    }
+
+    /**
+     * 安全温和修剪 EnginePreloader 两个零淘汰 ConcurrentHashMap（保留最近/指定条目，绝不 clear()）。
+     */
+    internal fun trimEnginePreloaderMapsSafely(maxKeep: Int = 16): Int {
+        val inst = enginePreloaderRef?.get() ?: return 0
+        val keep = maxKeep.coerceAtLeast(8)
+        var removedTotal = 0
+        listOf("LJJIIJ", "LJJIIJZLJL").forEach { fieldName ->
+            val map = runCatching {
+                XposedHelpers.getObjectField(inst, fieldName) as? ConcurrentHashMap<*, *>
+            }.getOrNull() ?: return@forEach
+            removedTotal += trimConcurrentMapBounded(
+                map,
+                maxSize = keep,
+                targetSize = keep,
+                keepKey = null
+            )
+        }
+        return removedTotal
+    }
+
+    private fun trimConcurrentMapBounded(
+        map: ConcurrentHashMap<*, *>,
+        maxSize: Int,
+        targetSize: Int,
+        keepKey: Any?
+    ): Int {
+        val cur = map.size
+        if (cur <= maxSize) return 0
+        val budget = (cur - targetSize).coerceAtLeast(0)
+        if (budget == 0) return 0
+        var removed = 0
+        val it = map.keys.iterator()
+        while (removed < budget && map.size > targetSize && it.hasNext()) {
+            val k = it.next()
+            if (keepKey != null && k == keepKey) continue
+            it.remove()
+            removed++
+        }
+        return removed
+    }
+
+    /**
+     * 防止 41.5.0 下 X.1JtJ.LIZ() 将云端默认 keva_preload_ab=0 或 3 回写覆盖 keva_repo_preload_ab=1。
+     */
+    private fun hookKevaPreloadSyncGuard(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val syncCls = XposedHelpers.findClassIfExists(OBF_415_KEVA_PRELOAD_SYNC, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(syncCls, "LIZ") ?: return false
+            if (m.returnType != Void.TYPE) return false
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    param.result = null
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 拦截 X.1JEA.LJIIL(String, Z) / LJIILL(String, I)，仅在 repoName == "ab_repo_cold_boot"
+     * 且键命中已实证白名单的 17 个类路径 AB 键时保底，防止 LX/08tM.LIZ() 运行期按云端默认值冲掉优化值；
+     * 开关关闭或非目标 repo 时完全放行。
+     */
+    private fun isColdBootRepoInstance(inst: Any?): Boolean {
+        if (inst == null) return false
+        var f = abRepoNameField
+        if (!abRepoNameFieldResolved) {
+            f = XposedHelpers.findFieldIfExists(inst.javaClass, "LIZJ")?.apply { isAccessible = true }
+            abRepoNameField = f
+            abRepoNameFieldResolved = true
+        }
+        val repoName = f?.let { runCatching { it.get(inst) as? String }.getOrNull() } ?: return false
+        return repoName == COLD_BOOT_REPO_NAME
+    }
+
+    private fun hookColdBootAbWriteGuard(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        var hooked = false
+        runCatching {
+            val syncCls = XposedHelpers.findClassIfExists(OBF_415_AB_REPO_SYNC, cl) ?: return@runCatching
+            XposedHelpers.findMethodExactIfExists(
+                syncCls,
+                "LJIIL",
+                String::class.java,
+                java.lang.Boolean.TYPE
+            )?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!memOptEnabled) return
+                        if (!isColdBootRepoInstance(param.thisObject)) return
+                        val key = param.args?.firstOrNull() as? String ?: return
+                        val overrideVal = R4_COLD_BOOT_BOOL_KEYS[key] ?: return
+                        param.args[1] = overrideVal
+                    }
+                })
+                hooked = true
+            }
+            XposedHelpers.findMethodExactIfExists(
+                syncCls,
+                "LJIILL",
+                String::class.java,
+                java.lang.Integer.TYPE
+            )?.let { m ->
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!memOptEnabled) return
+                        if (!isColdBootRepoInstance(param.thisObject)) return
+                        val key = param.args?.firstOrNull() as? String ?: return
+                        val overrideVal = R4_COLD_BOOT_INT_KEYS[key] ?: return
+                        param.args[1] = overrideVal
+                    }
+                })
+                hooked = true
+            }
+        }
+        return hooked
+    }
+
+    /**
+     * 应用或安全还原 ThreadPoolHelper 静态上限及已提前创建的 LIZJ (tp-io) 实例；
+     * 还原时仅当字段仍等于本模块写入的上限值才回写，避免覆盖宿主后续动态调整。
+     */
+    private fun applyOrRestoreThreadPoolCaps(enable: Boolean) {
+        synchronized(tpStateLock) {
+            val helperCls = tpHelperClsRef ?: return
+            if (enable) {
+                val curIo = runCatching { XposedHelpers.getStaticIntField(helperCls, "LIZLLL") }.getOrDefault(0)
+                if (curIo <= 0 || curIo > MAX_TP_IO_POOL_SIZE) {
+                    if (tpOrigIoPoolSize == null) tpOrigIoPoolSize = curIo
+                    runCatching { XposedHelpers.setStaticIntField(helperCls, "LIZLLL", MAX_TP_IO_POOL_SIZE) }
+                }
+                val curKeepAlive = runCatching { XposedHelpers.getStaticIntField(helperCls, "LJ") }.getOrDefault(30)
+                if (curKeepAlive > MAX_TP_KEEP_ALIVE_SEC) {
+                    if (tpOrigKeepAliveSec == null) tpOrigKeepAliveSec = curKeepAlive
+                    runCatching { XposedHelpers.setStaticIntField(helperCls, "LJ", MAX_TP_KEEP_ALIVE_SEC) }
+                }
+                val curSerialKeepAlive = runCatching { XposedHelpers.getStaticIntField(helperCls, "LJFF") }.getOrDefault(30)
+                if (curSerialKeepAlive > MAX_TP_SERIAL_FIXED_KEEP_ALIVE_SEC) {
+                    if (tpOrigSerialKeepAliveSec == null) tpOrigSerialKeepAliveSec = curSerialKeepAlive
+                    runCatching { XposedHelpers.setStaticIntField(helperCls, "LJFF", MAX_TP_SERIAL_FIXED_KEEP_ALIVE_SEC) }
+                }
+                // 兜底：若 LIZJ (tp-io) 在 install() 之前已按 128 创建，则在不破坏 corePoolSize 前提下收敛上限
+                val existingIo = runCatching {
+                    XposedHelpers.getStaticObjectField(helperCls, "LIZJ") as? java.util.concurrent.ThreadPoolExecutor
+                }.getOrNull()
+                if (existingIo != null && existingIo.corePoolSize <= MAX_TP_IO_POOL_SIZE) {
+                    if (existingIo.maximumPoolSize > MAX_TP_IO_POOL_SIZE) {
+                        if (tpOrigExistingIoMaxSize == null) {
+                            tpOrigExistingIoMaxSize = existingIo.maximumPoolSize
+                            tpExistingIoRef = java.lang.ref.WeakReference(existingIo)
+                        }
+                        runCatching { existingIo.maximumPoolSize = MAX_TP_IO_POOL_SIZE }
+                    }
+                    val curKaMs = existingIo.getKeepAliveTime(java.util.concurrent.TimeUnit.MILLISECONDS)
+                    val maxKaMs = MAX_TP_KEEP_ALIVE_SEC * 1000L
+                    if (curKaMs > maxKaMs) {
+                        if (tpOrigExistingIoKeepAliveMs == null) {
+                            tpOrigExistingIoKeepAliveMs = curKaMs
+                            tpExistingIoRef = java.lang.ref.WeakReference(existingIo)
+                        }
+                        runCatching { existingIo.setKeepAliveTime(maxKaMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    }
+                }
+            } else {
+                tpOrigIoPoolSize?.let { orig ->
+                    val cur = runCatching { XposedHelpers.getStaticIntField(helperCls, "LIZLLL") }.getOrNull()
+                    if (cur == MAX_TP_IO_POOL_SIZE) {
+                        runCatching { XposedHelpers.setStaticIntField(helperCls, "LIZLLL", orig) }
+                    }
+                    tpOrigIoPoolSize = null
+                }
+                tpOrigKeepAliveSec?.let { orig ->
+                    val cur = runCatching { XposedHelpers.getStaticIntField(helperCls, "LJ") }.getOrNull()
+                    if (cur == MAX_TP_KEEP_ALIVE_SEC) {
+                        runCatching { XposedHelpers.setStaticIntField(helperCls, "LJ", orig) }
+                    }
+                    tpOrigKeepAliveSec = null
+                }
+                tpOrigSerialKeepAliveSec?.let { orig ->
+                    val cur = runCatching { XposedHelpers.getStaticIntField(helperCls, "LJFF") }.getOrNull()
+                    if (cur == MAX_TP_SERIAL_FIXED_KEEP_ALIVE_SEC) {
+                        runCatching { XposedHelpers.setStaticIntField(helperCls, "LJFF", orig) }
+                    }
+                    tpOrigSerialKeepAliveSec = null
+                }
+                val ioExec = tpExistingIoRef?.get()
+                if (ioExec != null) {
+                    tpOrigExistingIoMaxSize?.let { orig ->
+                        if (ioExec.maximumPoolSize == MAX_TP_IO_POOL_SIZE) {
+                            runCatching { ioExec.maximumPoolSize = orig }
+                        }
+                    }
+                    tpOrigExistingIoKeepAliveMs?.let { orig ->
+                        val maxKaMs = MAX_TP_KEEP_ALIVE_SEC * 1000L
+                        if (ioExec.getKeepAliveTime(java.util.concurrent.TimeUnit.MILLISECONDS) == maxKaMs) {
+                            runCatching { ioExec.setKeepAliveTime(orig, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        }
+                    }
+                }
+                tpOrigExistingIoMaxSize = null
+                tpOrigExistingIoKeepAliveMs = null
+                tpExistingIoRef = null
+            }
+        }
+    }
+
+    /**
+     * 线程风暴安全收敛（classes48.dex 字节码实证）：
+     * - ThreadPoolHelper.LIZLLL 默认 0（代表 getIOExecutor 128），仅 <=0 或 >24 时封顶为 24，绝不放大 1..24；
+     * - ThreadPoolHelper.LJ 默认 30s（tp-io / tp-default / tp-reject），仅 >12s 时封顶为 12s；
+     * - ThreadPoolHelper.LJFF 默认 30s（tp-serial / tp-fixed，当 options.LJFF < 0 时），仅 >15s 时封顶为 15s；
+     * - 若 LIZJ (tp-io) 在 install 前已创建，同步收敛其 maximumPoolSize/keepAliveTime，并支持开关切回还原；
+     * - X.1jBe.LIZ(ThreadPoolOptions) 封顶 options.LJII 与返回执行器 maximumPoolSize <= 24（含 options==null 分支）。
+     */
+    private fun hookThreadPoolStormCaps(cl: ClassLoader): Boolean {
+        var hooked = false
+        runCatching {
+            val helperCls = XposedHelpers.findClassIfExists(THREAD_POOL_HELPER_CLS, cl) ?: return@runCatching
+            tpHelperClsRef = helperCls
+            if (memOptEnabled) {
+                applyOrRestoreThreadPoolCaps(true)
+            }
+            hooked = true
+        }
+        if (isDouyin41501()) {
+            runCatching {
+                val tpFactoryCls = XposedHelpers.findClassIfExists(OBF_415_TP_IO_FACTORY, cl) ?: return@runCatching
+                val optsCls = XposedHelpers.findClassIfExists("com.ss.android.ugc.aweme.thread.ThreadPoolOptions", cl)
+                val m = if (optsCls != null) {
+                    XposedHelpers.findMethodExactIfExists(tpFactoryCls, "LIZ", optsCls)
+                } else {
+                    tpFactoryCls.declaredMethods.firstOrNull { it.name == "LIZ" && it.parameterTypes.size == 1 }
+                } ?: return@runCatching
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!memOptEnabled) return
+                        val opts = param.args?.firstOrNull() ?: return
+                        runCatching {
+                            val cur = XposedHelpers.getIntField(opts, "LJII")
+                            if (cur <= 0 || cur > MAX_TP_IO_POOL_SIZE) {
+                                XposedHelpers.setIntField(opts, "LJII", MAX_TP_IO_POOL_SIZE)
+                            }
+                        }
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!memOptEnabled) return
+                        val exec = param.result as? java.util.concurrent.ThreadPoolExecutor ?: return
+                        runCatching {
+                            if (exec.maximumPoolSize > MAX_TP_IO_POOL_SIZE && exec.corePoolSize <= MAX_TP_IO_POOL_SIZE) {
+                                exec.maximumPoolSize = MAX_TP_IO_POOL_SIZE
+                            }
+                        }
+                    }
+                })
+                hooked = true
+            }
+            // Round 5 实证护栏：LX/1Isx.LIZ(Context) 晚于 install() 运行时会无条件将 io_pool_size_repo sput 进 ThreadPoolHelper.LIZLLL
+            runCatching {
+                val isxCls = XposedHelpers.findClassIfExists(OBF_415_COLD_BOOT_IO_OVERRIDE, cl) ?: return@runCatching
+                val m = XposedHelpers.findMethodExactIfExists(isxCls, "LIZ", Context::class.java) ?: return@runCatching
+                XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!memOptEnabled) return
+                        applyOrRestoreThreadPoolCaps(true)
+                    }
+                })
+                hooked = true
+            }
+        }
+        return hooked
+    }
+
+    /**
+     * Round 5 实证：comment_high_memory_reduce_use (X.00uX.LIZ()Z)。
+     * 全 53 DEX 核实 LX/00uX.LIZIZ 仅 <clinit>/LIZ() 访问，LX/0a33 强引用字段零外部直读，
+     * 15 处消费点（classes13.dex 14 处 + LY/AObjectS346S0000000_39.invoke$1）覆盖 WeakReference 包装组件/VM、
+     * Fragment 生命周期绑定、RecyclerView attach/detach EventBus 解绑（3 个子类均调用 LJJIIZI）；
+     * 高内存回调 DDPFCommentBridgeImpl 已校验 checkShowing=true 不误关正在显示的评论区。
+     * 注：首次调用锁存进程级结果以对齐 Kotlin Lazy 语义，防止运行期动态切换导致 LX/0a33 强/弱引用字段错位。
+     */
+    private fun hookCommentHighMemoryReduce(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val cls = XposedHelpers.findClassIfExists(OBF_415_COMMENT_HIGH_MEM_REDUCE, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(cls, "LIZ") ?: return false
+            if (!Modifier.isStatic(m.modifiers) || m.returnType != java.lang.Boolean.TYPE) return false
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    var eff = commentHighMemEffective.get()
+                    if (eff == -1) {
+                        val candidate = if (memOptEnabled) 1 else 0
+                        commentHighMemEffective.compareAndSet(-1, candidate)
+                        eff = commentHighMemEffective.get()
+                    }
+                    if (eff != 1) return
+                    param.result = true
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 保守读取宿主冷启动阶段标志 LX/1Im1.LIZ（默认 true，首屏结束后由 AppLaunchFpsReportHelp.LIZJ 置 false）。
+     * 仅使用 findLoadedClass 避免提前触发 <clinit>；读取失败或尚未加载时保守视为仍在冷启动阶段。
+     */
+    private fun isHostColdLaunchPhase(cl: ClassLoader): Boolean {
+        var f = coldLaunchFlagField
+        if (!coldLaunchFlagFieldResolved) {
+            val loaded = runCatching {
+                val flc = ClassLoader::class.java.getDeclaredMethod("findLoadedClass", String::class.java)
+                    .apply { isAccessible = true }
+                flc.invoke(cl, OBF_415_COLD_LAUNCH_FLAG) as? Class<*>
+            }.getOrNull() ?: return true
+            f = XposedHelpers.findFieldIfExists(loaded, "LIZ")?.takeIf {
+                Modifier.isStatic(it.modifiers) && it.type == java.lang.Boolean.TYPE
+            }?.apply { isAccessible = true }
+            coldLaunchFlagField = f
+            coldLaunchFlagFieldResolved = true
+        }
+        return f?.let { runCatching { it.getBoolean(null) }.getOrNull() } ?: true
+    }
+
+    /**
+     * Round 5 实证：NitaConfigServiceImpl.LIZIZ()Z 读取 key_nita_mem_opt_force_disable_cache，
+     * 全 53 DEX 唯一消费者为 Nita.preCreateView(String, int, Context)，返回 true 直接跳过后台预建 View（LX/1X5q.LIZ 100% 按需 inflate）。
+     * 严格尊重宿主冷启动保护 LX/1Im1.LIZ：冷启动阶段（true）不强改，首屏结束后（false）生效，与官方语义完全一致。
+     */
+    private fun hookNitaDisablePreCreateCache(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val cls = XposedHelpers.findClassIfExists(NITA_CONFIG_SERVICE_IMPL_CLS, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(cls, "LIZIZ") ?: return false
+            if (m.returnType != java.lang.Boolean.TYPE) return false
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    if (isHostColdLaunchPhase(cl)) return
+                    param.result = true
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 5 实证加固：ConnectManagerLeakOptAB (X.1J6C.LIZ(Application)，实例方法) 内部仅捕获
+     * NoSuchMethodException/NoSuchFieldException，外层 JatoBootFinishTask.run 0302 无 try/catch；
+     * 在 Android 14+ 严格 hiddenapi 下若抛 SecurityException 会打断后续 Tlab/GC 优化任务。
+     * 致命 JVM 错误（VirtualMachineError/ThreadDeath）立即重抛，绝不吞并。
+     */
+    private fun hookConnectManagerLeakOptGuard(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val cls = XposedHelpers.findClassIfExists(OBF_415_CONNECT_MGR_LEAK_OPT, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(cls, "LIZ", Application::class.java) ?: return false
+            if (Modifier.isStatic(m.modifiers) || m.returnType != Void.TYPE) return false
+            XposedBridge.hookMethod(m, object : XC_MethodReplacement() {
+                override fun replaceHookedMethod(param: MethodHookParam): Any? {
+                    try {
+                        return XposedBridge.invokeOriginalMethod(param.method, param.thisObject, param.args)
+                    } catch (t: Throwable) {
+                        if (t is VirtualMachineError || t is ThreadDeath) throw t
+                        HostRuntime.log(
+                            LogLevel.WARN,
+                            "PERF",
+                            "ConnectManagerLeakOpt 初始化异常已隔离",
+                            t.javaClass.simpleName + ": " + (t.message ?: "")
+                        )
+                        return null
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 6 实证（libttmplayer.so 0x204d94/0x2240dc/0x2a649c + classes46.dex AJMediaCodec）：
+     * 宿主默认硬件解码持久化池 pPool 容量为 2（LX/1f3x.<init>），但云端/AB 可经 av_key=25539 / direct_key_48889
+     * 调 AJMediaCodec.setUnifyCodecPersistPoolSize(int) 拉高至 5。
+     * 仅在 memOptEnabled 时将 >2 的请求封顶为 2（保留 <=2 与 <=0 原路径，不影响秒播复用）。
+     */
+    private fun hookMediaCodecPersistPoolCap(cl: ClassLoader): Boolean {
+        return runCatching {
+            val codecCls = XposedHelpers.findClassIfExists(AJ_MEDIA_CODEC_CLS, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(
+                codecCls,
+                "setUnifyCodecPersistPoolSize",
+                java.lang.Integer.TYPE
+            ) ?: return false
+            if (Modifier.isStatic(m.modifiers) || m.returnType != Void.TYPE) return false
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    val requested = param.args?.getOrNull(0) as? Int ?: return
+                    if (requested > MAX_MEDIA_CODEC_PERSIST_POOL_SIZE) {
+                        param.args[0] = MAX_MEDIA_CODEC_PERSIST_POOL_SIZE
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 6 实证（classes35.dex :: LX/1Jji.run 与 LX/1JtJ）：
+     * LX/1Jji.run() 将启动期收集到的 LX/1JtJ.LIZIZ (LinkedHashSet) 无上限全量写入 keva_repo_preload_names_array。
+     * 在 beforeHookedMethod 中先置 LIZ=false，并有限次尝试 LIZJ AtomicInteger CAS(0,1)（防自旋死锁）；
+     * 仅保留前 64 个早期打开的核心 repo，删除多余尾部项，并在 finally 立即释放锁。
+     * 注：仅当抢锁失败（20 次 yield 后仍忙）时保守放行原方法，绝不自旋死锁。
+     */
+    private fun hookKevaPreloadNamesDumpCap(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val taskCls = XposedHelpers.findClassIfExists(OBF_415_KEVA_PRELOAD_DUMP_TASK, cl) ?: return false
+            val holderCls = XposedHelpers.findClassIfExists(OBF_415_KEVA_PRELOAD_SYNC, cl) ?: return false
+            val runMethod = XposedHelpers.findMethodExactIfExists(taskCls, "run") ?: return false
+            if (runMethod.returnType != Void.TYPE) return false
+            val flagField = XposedHelpers.findFieldIfExists(holderCls, "LIZ")?.takeIf {
+                Modifier.isStatic(it.modifiers) && it.type == java.lang.Boolean.TYPE
+            }?.apply { isAccessible = true } ?: return false
+            val setField = XposedHelpers.findFieldIfExists(holderCls, "LIZIZ")?.takeIf {
+                Modifier.isStatic(it.modifiers) && java.util.Set::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true } ?: return false
+            val lockField = XposedHelpers.findFieldIfExists(holderCls, "LIZJ")?.takeIf {
+                Modifier.isStatic(it.modifiers) && AtomicInteger::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true } ?: return false
+
+            XposedBridge.hookMethod(runMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    runCatching {
+                        flagField.setBoolean(null, false)
+                        val lock = lockField.get(null) as? AtomicInteger ?: return@runCatching
+                        var acquired = false
+                        for (attempt in 0 until 20) {
+                            if (lock.compareAndSet(0, 1)) {
+                                acquired = true
+                                break
+                            }
+                            Thread.yield()
+                        }
+                        if (!acquired) return@runCatching
+                        try {
+                            val set = setField.get(null) as? MutableSet<*> ?: return
+                            if (set.size > MAX_KEVA_PRELOAD_NAMES_SIZE) {
+                                val it = set.iterator()
+                                var kept = 0
+                                while (it.hasNext()) {
+                                    it.next()
+                                    if (kept >= MAX_KEVA_PRELOAD_NAMES_SIZE) {
+                                        it.remove()
+                                    } else {
+                                        kept++
+                                    }
+                                }
+                            }
+                        } finally {
+                            lock.set(0)
+                        }
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 6 审查重构（classes35.dex :: DStrategyPreloadVideoHelper.onDestroy）：
+     * 全 53 DEX 实证 fix_dplayer_preload_memory_cache_leak 唯一消费点为 DStrategyPreloadVideoHelper.onDestroy()；
+     * 绝不拦截全局高频 ABManager.getBooleanValue，改为精准 Hook DStrategyPreloadVideoHelper.onDestroy() (private final ()V)
+     * afterHookedMethod：零热路径开销、幂等执行 i.evictAll() + 清 j/k 列表 + 置 m=null / l=false，开关关闭即时恢复。
+     */
+    private fun hookDPlayerPreloadCacheLeakFix(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val helperCls = XposedHelpers.findClassIfExists(DPLAYER_PRELOAD_HELPER_CLS, cl) ?: return false
+            val onDestroyMethod = XposedHelpers.findMethodExactIfExists(helperCls, "onDestroy") ?: return false
+            if (Modifier.isStatic(onDestroyMethod.modifiers) || onDestroyMethod.returnType != Void.TYPE) return false
+            val fieldI = XposedHelpers.findFieldIfExists(helperCls, "i")?.takeIf {
+                android.util.LruCache::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true } ?: return false
+            val fieldJ = XposedHelpers.findFieldIfExists(helperCls, "j")?.takeIf {
+                java.util.List::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true }
+            val fieldK = XposedHelpers.findFieldIfExists(helperCls, "k")?.takeIf {
+                java.util.List::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true }
+            val fieldM = XposedHelpers.findFieldIfExists(helperCls, "m")?.apply { isAccessible = true }
+            val fieldL = XposedHelpers.findFieldIfExists(helperCls, "l")?.takeIf {
+                it.type == java.lang.Boolean.TYPE
+            }?.apply { isAccessible = true }
+
+            XposedBridge.hookMethod(onDestroyMethod, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.throwable != null || !memOptEnabled) return
+                    val self = param.thisObject ?: return
+                    runCatching {
+                        (fieldI.get(self) as? android.util.LruCache<*, *>)?.evictAll()
+                        (fieldJ?.get(self) as? MutableList<*>)?.clear()
+                        (fieldK?.get(self) as? MutableList<*>)?.clear()
+                        fieldM?.set(self, null)
+                        fieldL?.setBoolean(self, false)
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 6 审查新增（classes.dex :: LX/00U6 + classes26.dex :: LX/10oC.LJII(Z)V）：
+     * PinchVMLeakFix 全 53 DEX 唯一消费点在 X.10oC.LJII(boolean)（继承 X.10tH.LJII 解绑路径）。
+     * 精准 Hook X.10oC.LJII(boolean) afterHookedMethod，零全局 ABManager 开销：
+     * 仅在 memOptEnabled && X.00U6.LIZIZ == false 时调用 PinchViewModel.tG(x) 移除 LiveData Observer（含非空守卫）。
+     */
+    private fun hookPinchVMLeakFix(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val presenterCls = XposedHelpers.findClassIfExists(OBF_415_PINCH_PRESENTER, cl) ?: return false
+            val ljiiMethod = XposedHelpers.findMethodExactIfExists(
+                presenterCls,
+                "LJII",
+                java.lang.Boolean.TYPE
+            ) ?: return false
+            if (Modifier.isStatic(ljiiMethod.modifiers) || ljiiMethod.returnType != Void.TYPE) return false
+            val vmCls = XposedHelpers.findClassIfExists(PINCH_VM_CLS, cl) ?: return false
+            val observerCls = XposedHelpers.findClassIfExists(
+                "com.ss.android.ugc.aweme.compat.nullable.Observer",
+                cl
+            ) ?: return false
+            val removeMethod = XposedHelpers.findMethodExactIfExists(vmCls, "tG", observerCls) ?: return false
+            val sField = XposedHelpers.findFieldIfExists(presenterCls, "s")?.apply { isAccessible = true } ?: return false
+            val xField = XposedHelpers.findFieldIfExists(presenterCls, "x")?.apply { isAccessible = true } ?: return false
+            val flagCls = XposedHelpers.findClassIfExists(OBF_415_PINCH_LEAK_FIX_FLAG, cl)
+            val flagField = flagCls?.let {
+                XposedHelpers.findFieldIfExists(it, "LIZIZ")?.takeIf { f ->
+                    Modifier.isStatic(f.modifiers) && f.type == java.lang.Boolean.TYPE
+                }?.apply { isAccessible = true }
+            }
+
+            XposedBridge.hookMethod(ljiiMethod, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    val self = param.thisObject ?: return
+                    if (flagField != null && runCatching { flagField.getBoolean(null) }.getOrDefault(false)) {
+                        return
+                    }
+                    runCatching {
+                        val vm = sField.get(self) ?: return
+                        if (!vmCls.isInstance(vm)) return
+                        val observer = xField.get(self) ?: return
+                        removeMethod.invoke(vm, observer)
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 针对 HighThreadOptExperiment=2 启用的 X.1J8U.LIZIZ 固定 5 线程池（keepAlive=30s 但宿主未开启核心线程超时）：
+     * 仅通过 findLoadedClass + Lazy.isInitialized() 惰性检查（绝不提前触发 <clinit> 或创建线程池），
+     * 若已初始化则开启 allowCoreThreadTimeOut(true)，让冷启后空闲 30s 的 SP 读取线程自动回收栈内存。
+     */
+    internal fun allowHighThreadPoolCoreTimeoutIfInitialized(cl: ClassLoader): Boolean {
+        if (!memOptEnabled || !isDouyin41501()) return false
+        return runCatching {
+            val loaded = runCatching {
+                val flc = ClassLoader::class.java.getDeclaredMethod("findLoadedClass", String::class.java)
+                    .apply { isAccessible = true }
+                flc.invoke(cl, OBF_415_HIGH_THREAD_OPT) as? Class<*>
+            }.getOrNull() ?: return false
+            val lazyField = XposedHelpers.findFieldIfExists(loaded, "LIZIZ")?.takeIf {
+                Modifier.isStatic(it.modifiers)
+            }?.apply { isAccessible = true } ?: return false
+            val lazyObj = lazyField.get(null) ?: return false
+            val initialized = runCatching {
+                XposedHelpers.callMethod(lazyObj, "isInitialized") as? Boolean
+            }.getOrNull() ?: return false
+            if (!initialized) return false
+            val exec = runCatching {
+                XposedHelpers.callMethod(lazyObj, "getValue") as? java.util.concurrent.ThreadPoolExecutor
+            }.getOrNull() ?: return false
+            if (exec.allowsCoreThreadTimeOut()) return false
+            if (exec.getKeepAliveTime(java.util.concurrent.TimeUnit.MILLISECONDS) <= 0L) return false
+            exec.allowCoreThreadTimeOut(true)
+            highThreadPoolRef = WeakReference(exec)
+            highThreadPoolTimeoutApplied.set(true)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyOrRestoreHighThreadPoolTimeout(enable: Boolean) {
+        if (enable) {
+            highThreadPoolRef?.get()?.let { exec ->
+                if (!exec.allowsCoreThreadTimeOut() &&
+                    exec.getKeepAliveTime(java.util.concurrent.TimeUnit.MILLISECONDS) > 0L
+                ) {
+                    runCatching {
+                        exec.allowCoreThreadTimeOut(true)
+                        highThreadPoolTimeoutApplied.set(true)
+                    }
+                }
+            }
+        } else if (highThreadPoolTimeoutApplied.compareAndSet(true, false)) {
+            highThreadPoolRef?.get()?.let { exec ->
+                if (exec.allowsCoreThreadTimeOut()) {
+                    runCatching { exec.allowCoreThreadTimeOut(false) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Round 7 实证（classes47.dex :: BDXWebViewPreloadTask.run + classes39.dex :: ALambdaS1749S0200000_43.invoke）：
+     * BOOT_FINISH 主进程预创建 BDX WebView（依赖 bdx_web_cold_start_pre_create_switch）。
+     * 直接精准 Hook BDXWebViewPreloadTask.run(Context) beforeHookedMethod，零全局 ABManager 开销：
+     * 开关开启时跳过冷启预建，用户打开 H5/WebView 时宿主按需创建，100% 可逆无副作用。
+     */
+    private fun hookBdxWebViewPreloadDisable(cl: ClassLoader): Boolean {
+        if (!isDouyin41501()) return false
+        return runCatching {
+            val taskCls = XposedHelpers.findClassIfExists(BDX_WEBVIEW_PRELOAD_TASK_CLS, cl) ?: return false
+            val runMethod = XposedHelpers.findMethodExactIfExists(
+                taskCls,
+                "run",
+                android.content.Context::class.java
+            ) ?: return false
+            if (Modifier.isStatic(runMethod.modifiers) || runMethod.returnType != Void.TYPE) return false
+            XposedBridge.hookMethod(runMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    param.result = null
+                }
+            })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Round 7 实证（classes46.dex :: LX/1f4P 旧版 & LX/1f4Q 新版 AudioTrackPool）：
+     * 队列仅存放已 pause()+flush() 的空闲 AudioTrack，取空时宿主按需新建，不伤播放链路。
+     * 仅通过 findLoadedClass 检查已加载单例（零 <clinit> 副作用）；
+     * 在 synchronized(inst) 内按宿主锁语义将超出 keepMax 的空闲轨出队到局部列表，释放锁后再异步调 LJI/LJIIIIZZ 释放。
+     * 注意：LX/1f4Q.LJIIIZ(int) 对 <=0 直接 return，故 keepMax==0 时显式持锁出队并调 LJIIIIZZ 释放。
+     * 返回提交释放的空闲 AudioTrack 数量。
+     */
+    internal fun trimAudioTrackPoolsSafely(cl: ClassLoader, keepMax: Int = 0): Int {
+        if (!memOptEnabled || !isDouyin41501() || keepMax < 0) return 0
+        val flc = runCatching {
+            ClassLoader::class.java.getDeclaredMethod("findLoadedClass", String::class.java)
+                .apply { isAccessible = true }
+        }.getOrNull() ?: return 0
+
+        fun drainPool(
+            clsName: String,
+            singletonFieldName: String,
+            queueFieldName: String,
+            releaseMethodName: String
+        ): Int {
+            val cls = runCatching { flc.invoke(cl, clsName) as? Class<*> }.getOrNull() ?: return 0
+            val singletonField = XposedHelpers.findFieldIfExists(cls, singletonFieldName)?.takeIf {
+                Modifier.isStatic(it.modifiers) && cls.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true } ?: return 0
+            val inst = runCatching { singletonField.get(null) }.getOrNull() ?: return 0
+            val queueField = XposedHelpers.findFieldIfExists(cls, queueFieldName)?.takeIf {
+                !Modifier.isStatic(it.modifiers) && java.util.Queue::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true } ?: return 0
+            val releaseMethod = XposedHelpers.findMethodExactIfExists(
+                cls,
+                releaseMethodName,
+                android.media.AudioTrack::class.java
+            )?.takeIf {
+                !Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE
+            } ?: return 0
+
+            val toRelease = ArrayList<android.media.AudioTrack>()
+            synchronized(inst) {
+                val queue = runCatching { queueField.get(inst) as? java.util.Queue<*> }.getOrNull()
+                    ?: return 0
+                var size = queue.size
+                while (size > keepMax && !queue.isEmpty()) {
+                    // 先 peek 校验字段结构再 poll，防止反射不匹配时吞掉队列元素却未释放 AudioTrack
+                    val head = queue.peek() ?: break
+                    val trackField = XposedHelpers.findFieldIfExists(head.javaClass, "LIZ")?.takeIf {
+                        !Modifier.isStatic(it.modifiers) &&
+                            android.media.AudioTrack::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true } ?: break
+                    val item = queue.poll() ?: break
+                    size--
+                    val track = runCatching { trackField.get(item) as? android.media.AudioTrack }.getOrNull()
+                    if (track != null) {
+                        toRelease.add(track)
+                    }
+                }
+            }
+            var released = 0
+            for (track in toRelease) {
+                runCatching {
+                    releaseMethod.invoke(inst, track)
+                    released++
+                }
+            }
+            return released
+        }
+
+        var total = 0
+        total += drainPool(OBF_415_AUDIO_TRACK_POOL_LEGACY, "LJIIIIZZ", "LJFF", "LJI")
+        total += drainPool(OBF_415_AUDIO_TRACK_POOL_REFACTOR, "k", "b", "LJIIIIZZ")
+        return total
+    }
+
+    /**
+     * 搜索视频预渲染池上限收敛（LY/AObjectS307S0000000.invoke$12 实证默认 3，下限 2）：
+     * 仅在 ABManager.getIntValue("search_video_pre_render_pool_size") 返回 >2 时收敛为 2，绝不放大 <=2 的值。
+     */
+    private fun hookSearchVideoPreRenderPoolCap(cl: ClassLoader): Boolean {
+        return runCatching {
+            val abCls = XposedHelpers.findClassIfExists(AB_MANAGER_CLS, cl) ?: return false
+            val m = XposedHelpers.findMethodExactIfExists(
+                abCls,
+                "getIntValue",
+                java.lang.Boolean.TYPE,
+                String::class.java,
+                java.lang.Integer.TYPE,
+                java.lang.Integer.TYPE
+            ) ?: return false
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (!memOptEnabled) return
+                    val key = param.args?.getOrNull(1) as? String ?: return
+                    if (key != "search_video_pre_render_pool_size") return
+                    val cur = param.result as? Int ?: return
+                    if (cur > MAX_SEARCH_PRE_RENDER_POOL_SIZE) {
+                        param.result = MAX_SEARCH_PRE_RENDER_POOL_SIZE
+                    }
+                }
+            })
+            true
+        }.getOrDefault(false)
     }
 
     private fun applySafeDefaultReturn(param: XC_MethodHook.MethodHookParam) {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">DySearchClean</string>
-    <string name="xposed_description">DySearchClean 三合一模块：抖音搜索中间页净化、评论区无水印原图/实况合成保存、防套娃内存护卫（LeakGuard）</string>
+    <string name="xposed_description">DySearchClean 三合一模块：抖音搜索中间页净化、评论区无水印原图/实况合成保存、内存优化</string>
 
     <string name="tab_settings">净化设置</string>
     <string name="tab_hooks">Hook 节点</string>
@@ -14,7 +14,7 @@
     <string name="section_core">核心净化</string>
     <string name="section_debug">调试与提示</string>
     <string name="section_hooks_core">核心挂载点</string>
-    <string name="section_hooks_fallback">兜底与防偷跑节点</string>
+    <string name="section_hooks_fallback">其他过滤项</string>
 
     <string name="action_copy_logs">复制日志</string>
     <string name="action_clear_logs">清空</string>

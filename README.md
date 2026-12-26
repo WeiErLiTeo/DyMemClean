@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--36)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Target](https://img.shields.io/badge/Douyin-41.5.0%20(410501)-111111?style=flat-square&logo=tiktok&logoColor=white)](#测试环境与采样说明)
 [![Framework](https://img.shields.io/badge/Hook-LSPosed%20%2F%20Xposed-5C6BC0?style=flat-square)](#结构概览)
-[![Native](https://img.shields.io/badge/Native-ARM64%20C-00599C?style=flat-square&logo=c&logoColor=white)](native/dymemtrim.c)
+[![Native](https://img.shields.io/badge/Native-ARM64%20C%2FC%2B%2B17-00599C?style=flat-square&logo=c&logoColor=white)](native/dymemtrim.c)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2%20%2B%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](#目录结构)
 [![R8](https://img.shields.io/badge/R8%20APK-~2.0%20MB-2E7D32?style=flat-square)](#构建与-ci)
 [![CI](https://github.com/WeiErLiTeo/DyMemClean/actions/workflows/build-release.yml/badge.svg)](https://github.com/WeiErLiTeo/DyMemClean/actions/workflows/build-release.yml)
@@ -12,10 +12,10 @@
 
 | 项目 | 说明 |
 | :--- | :--- |
-| 当前版本 | `v6.2.0`（`versionCode = 33`，开启 R8 后安装包约 `2.0 MB`） |
+| 当前版本 | `v7.0.2`（`versionCode = 47`，CI 开启 R8；本地开发使用无 R8 `fastRelease` 约 `13.3 MiB`） |
 | 适配目标 | 抖音 `41.5.0`（`versionCode = 410501`，ART `speed-profile`） |
-| 原生组件 | `arm64-v8a`（`libdymemtrim.so`，约 `21 KB`，仅依赖 `libc.so` / `libdl.so`） |
-| 作用边界 | 仅作用于目标应用用户态进程；不修改系统分区或内核参数，不触碰安全校验库（`libmetasec_ml.so` / `libbdbadger.so`），保留后台音频播放服务（`DBgPlayService`） |
+| 原生组件 | `arm64-v8a`（C + C++17 混合编译 `libdymemtrim.so`，约 `31 KB`，仅依赖 `libc.so` / `libdl.so`，零 `libc++_shared.so`） |
+| 作用边界 | 仅作用于目标应用用户态进程；不修改系统分区或内核参数，不触碰安全校验库（`libmetasec_ml.so` / `libbdbadger.so`），保留后台音频播放服务（`DBgPlayService`）及第三方模块（`com.example.dyhelper` / `com.yuexin.panel`） |
 
 ---
 
@@ -29,27 +29,27 @@ flowchart LR
 
     subgraph SG_C["原生内存回收库 (libdymemtrim.so)"]
         C1["系统调用限制 (ByteHook)\nmallopt / madvise(WILLNEED) / mlock / posix_fadvise(WILLNEED)"]
-        C2["匿名只读 DEX 文件映射\n去重写入 code_cache 后以 MAP_FIXED 替换"]
-        C3["分档纯净页回收\n前台定时零脏页回收 / 退后台整段零脏页回收"]
-        C4["分配器参数调整\nM_DECAY_TIME=0 与 M_PURGE_ALL(-104)"]
+        C2["匿名只读 DEX 文件映射\n单 fd 头校验后写入 code_cache 并以 MAP_FIXED 替换"]
+        C3["分档纯净页回收与缓存归还\nWCDB/HarfBuzz/Purge + 退后台无损标冷"]
+        C4["叶子库按需 dlopen 护栏\n仅拦截经 try/catch 与 DT_NEEDED 双重确认的库"]
     end
 
-    subgraph SG_J["Java / ART 内存管理"]
-        J1["页面销毁与返回主页清理\nFragment 视图释放与视频预载取消"]
-        J2["静态缓存清理\n扫描已加载类并移除已销毁页面引用"]
-        J3["配额与定时调度\n低内存标识、前台冷却阈值与退后台延迟回收"]
+    subgraph SG_J["Java / ART 内存与进程治理"]
+        J1["多进程隔离与子进程治理 (XposedEntry)\n四不原则 + 区分 Service.onCreate 与 JobService.onStartJob"]
+        J2["全界面离屏与生命周期清理\n帧预算分片、淡入动画保护、评论区宿主穿透、AudioTrack/XPool 回收"]
+        J3["官方 AB 与缓存池收敛\n18+ 项实证开关、AVMDL/MediaCodec/Lynx/线程池/静态泄漏岛兜底"]
     end
 
     subgraph SG_F["界面精简与辅助功能"]
         F1["SearchMidHookEngine (搜索中间页精简，保留图文全屏)"]
-        F2["PerfTurboEngine (限制部分遥测、预载及 APSService 绑定)"]
+        F2["PerfTurboEngine (遥测/预载/反向扩容拦截与 APSService 过滤)"]
         F3["AiKillerEngine (隐藏部分 AI 入口)"]
         F4["com.douplus.lite (评论区图片、视频与实况保存)"]
     end
 
-    C1 --> R1["减少非必要的预读与页锁定"]
+    C1 --> R1["减少非必要的预读、扩容与页锁定"]
     C2 --> R2["降低匿名只读 DEX 私有脏页"]
-    C3 --> R3["按需释放未修改的只读代码页"]
+    C3 --> R3["按需释放未修改的只读页与分配器碎片"]
 ```
 
 ---
@@ -58,13 +58,25 @@ flowchart LR
 
 | 模块 | 主要文件 | 功能与限制 |
 | :--- | :--- | :--- |
-| **原生内存回收库** | `native/dymemtrim.c` | ① 通过 `dl_iterate_phdr` 定位宿主已加载的 `libbytehook.so`，对宿主 `.so`（如 `libjato.so`、`libsysoptimizer.so`、`libkeva.so`、`libeffect.so`）拦截 `mallopt(M_DECAY_TIME > 0)`、`madvise(MADV_WILLNEED)`、`mlock`/`mlock2` 及 `posix_fadvise(POSIX_FADV_WILLNEED)`；<br>② 尝试拦截少量非核心 `.so` 的延迟 `dlopen`；<br>③ 校验 `r--p` 匿名 DEX 后写入 `code_cache/dyclean_dexback/` 并以 `MAP_PRIVATE \| MAP_FIXED` 转为可回收的文件映射；<br>④ 仅针对 `Private_Dirty == 0` 的代码/资源页或经 `pagemap` / `mincore + pread/memcmp` 校验一致的页面执行 `MADV_DONTNEED`，跳过已修改脏页。 |
-| **内存调度与配额** | `ExtremeMemSlimmer.kt` | 统一调用 `libdymemtrim.so`、`VMRuntime.setTargetHeapUtilization(0.85f)` / `trimHeap()`；向宿主返回较低的内存配额提示（`128 MB` / `3 GB` / `isLowRamDevice = true`）；前台每 `10s` 执行一次轻量零脏页回收，退后台收缩后 `+1.8s` 补充一次分配器归还。 |
-| **页面生命周期清理** | `MemoryGuardEngine.kt` | 在搜索、详情、图文、个人页等二级页面销毁及返回主页时清理视图与缓存池；在 `Fragment.onDestroyView` 释放离屏视图引用；通过 `findLoadedClass` 仅扫描已加载的静态缓存类并移除已销毁的 `Activity` / 离屏 `View` 引用；前台按 `980 MB / 18s` 冷却异步执行轻度收缩，不主动调用 `System.gc()`。 |
-| **预加载与服务控制** | `PerfTurboEngine.kt` | 跳过部分广告预载、Pitaya、GPU 超分/锐化及日志遥测任务；在 `ContextImpl.bindService*` 过滤 `APSService` 绑定；保留拍摄、支付、客服与 `DBgPlayService`（退后台继续播放音频）。 |
-| **界面精简** | `SearchMidHookEngine.kt`<br>`AiKillerEngine.kt` | 过滤搜索中间页「猜你想搜」与底部推荐信息流，保留搜索历史与图文全屏浏览；隐藏部分评论区与搜索页 AI 入口。 |
-| **评论区媒体保存** | `com.douplus.lite/*` | 支持保存评论区图片、视频及实况照片（Motion Photo）。 |
-| **配置界面** | `ui/*` / `hostui/*` | Jetpack Compose 独立配置页与宿主内嵌设置入口，默认关闭详细日志（`verboseLogEnabled = false`）。 |
+| **原生内存回收库** | `native/dymemtrim.c`<br>`native/dymemtrim_cpp.cpp` | ① 通过 `dl_iterate_phdr` + ByteHook 对宿主 `.so` 拦截 `mallopt(M_DECAY_TIME)`（阻断负值与 `>1s` 拉长）、`madvise(MADV_WILLNEED)`、`mlock`/`mlock2` 及 `posix_fadvise(WILLNEED)`；<br>② 仅在 C 层拦截经 `DT_NEEDED` 与 DEX 异常表双重确认带 `catch` 的叶子库（如 `libjarvis-trace.so`、`libbytennllm-jni.so` 等）；<br>③ `nativeRemapAnonDexToFile()` 在单 `fd` 内完成 `fstat` + `pread(0x28)` 与内存头逐字节校验后再执行 `MAP_FIXED` 替换；<br>④ 启用 `WCDBCorePurgeAllDatabase()`、`SkShaper::PurgeHarfBuzzCache()` 与 Bionic `mallopt(M_PURGE_ALL)`，并带 `vdex` 轮转负缓存（`skip_only`）避免重复扫描 IO；C++17 模块零 `libc++_shared.so` 依赖。 |
+| **多进程隔离入口** | `XposedEntry.kt` | 非主进程严格执行“四不原则”（不初始化 `HostRuntime`、不发 IPC、不读写 SP/缓存、不加载 `.so`）；精确区分普通 `Service`（拦截 `onCreate` 短路 `stopSelf()`，含修正包名 `AppSelfCleanService` 及 `:bm`/`:push`/`:pushservice`/`:smp` 组件）与真 `JobService`（保留 `onBind()` 握手、`onStartJob()` 直接返回 `false`）。 |
+| **内存调度与配额** | `ExtremeMemSlimmer.kt` | 统一调度 `libdymemtrim.so`、`VMRuntime.setTargetHeapUtilization(0.72f)` / `trimHeap()` 与 `128 MB` / `3 GB` 低内存提示；前台回收改为 `triggerForegroundColdPageTrimAsync` 返回 `Boolean` 统一抢锁，消除并发抢占与双重 `M_PURGE_ALL`。 |
+| **离屏视图与池清理** | `GenericLifecycleTeardown.kt` | 全界面帧预算分片可逆离屏清理（每片 `<=2.5ms`）；修复 `CountingMemoryCache` 中 `X.1LBg.LJ` 为单张图片最大字节上限（`2MB`/`4MB`）并锁定 `LJIJJ()` 反弹；仅在真正隐藏时允许 Fresco `onDetach()`，移除下游 `alpha <= 0.01f` 误判防止淡入动画首帧闪清。 |
+| **页面生命周期与静态泄漏兜底** | `MemoryGuardEngine.kt` | 补齐 `CommentListFragment.onShow()` 对称恢复并在 `onDismiss` 安全穿透宿主 `Activity.supportFragmentManager` 中的 `comment_page` 与 `KeyboardFragment`；新增 `RipsSessionListAdapter` 多实例弱引用集合追踪与后台清理；在退后台非听声态安全释放 BDX `XPool` 与空闲 `AudioTrackPool`（听声态绝不动）；通过 `findLoadedClass` 与 `Lifecycle.currentState == DESTROYED` fail-closed 守卫兜底清理 **4.1–4.16** 静态泄漏岛（含 `MessagesFragment3.E`、`SessionListPreUI2.E`、`FollowRedPointHelper`、`ProfileChangeDialogFragment.l`、`X.1i3p.LIZLLL`、`X.1Wj7`/`X.1Wiy`、`X.0VGP`、`X.1EC9`）。 |
+| **官方 AB 与预加载/线程池治理** | `PerfTurboEngine.kt` | 基于抖音 `41.5.0` 全 53 DEX 与核心 `.so` 反汇编实证，对齐单进程 `mode=0` 管理 `ab_repo_cold_boot` 实证省内存/防泄漏开关（含 `NetXCacheCleanEnableOpt=true`、`KevaDisablePreloadAB=1` + `keva_repo_preload_ab=1`、`ViewPagerSyncFrameStateLeakFix=1`、`AlienCardHunter*`、`HighThreadOptExperiment=2`、`AppLogCacheLimitOpt=64`、`ThinMemorySafeViewSkipDetach=1` 等）；封顶 `AVMDLDataLoader`（含 `setConfigureInternal` 与 `7449`/`102` 隐藏键）、`AJMediaCodec` 持久化池 `<=2`、`search_video_pre_render_pool_size <= 2`、`LynxEnv` QuickJS Context 池 `<=2`（不放大显式 `0/1`）及 `ThreadPoolHelper`/`X.1jBe.LIZ`（`tp-io <= 24`）并按需为 `X.1J8U.LIZIZ` 开启 `allowCoreThreadTimeOut(true)`；精准 Hook `DStrategyPreloadVideoHelper.onDestroy()`、`PinchVMLeakFix`、`BDXWebViewPreloadTask.run()` 与 `NitaConfigServiceImpl.LIZIZ()`（保留 `LX/1Im1.LIZ` 冷启保护）；阻断 `libsysoptimizer.so`/`libjato.so` 中反向扩容/推迟 GC 入口并保留 `DBgPlayService`。 |
+| **界面精简与评论保存** | `SearchMidHookEngine.kt`<br>`AiKillerEngine.kt`<br>`com.douplus.lite/*` | 过滤搜索中间页「猜你想搜」与底部推荐信息流，保留搜索历史与图文全屏浏览；隐藏部分 AI 入口；支持保存评论区图片、视频及实况照片（Motion Photo）。 |
+| **离线回归单测** | `tools/test_*.py` | 5 套离线单测覆盖预算状态机、ARM64 原生库 ELF 与实调、离屏清理边界、回收状态守卫，以及 Round 1–7 全部反汇编实证逻辑与边界行为模型。 |
+| **配置界面** | `ui/*` / `hostui/*` | Jetpack Compose 独立配置页与宿主内嵌设置入口，本轮加固未做任何 UI、布局、动画或按钮变更。 |
+
+---
+
+## `v7.0.2` 离线逆向加固要点（2026-12-26）
+
+基于 `craft-anything` 对抖音 `41.5.0` 本地 `base.apk`（53 个 DEX、248 个 `.so`、`AndroidManifest.xml`）完成 7 轮离线逆向审计与修复，关键闭环包括：
+
+- **修复致命隐患**：纠正 `X.1LBg.LJ` 字节上限误当条目数的问题；修正 `AppSelfCleanService` 包名与 `JobService`/`Service` 生命周期契约；拔除会饿死全局 `tp-io` 的 `io_pool_size_repo=2`；纠正 `keva_repo_preload_ab=1` 配合 `KevaDisablePreloadAB=1`；对齐 `signal_stack_madvise_opt` 单进程 `mode=0`。
+- **实证回退不安全/无效项**：回退 `LynxEnv.nativeCleanExternalCache()`（仅清配置/URL map）、`FrescoReleaseReferenceAB`（`LX/1LBX`/`LX/1LBW` 锁错对象且多开线程）、`PreloadMessageRecycleExp`（`LX/1ZNI` 跨线程 `LinkedHashMap` TOCTOU），并排除 `ProcessThreadTrimOptAB`、`MainActivityRepoPreloadOptV3`、`AlogNativeCacheOptExperiment`、`CacheRepositoryOptExp` 等反向/增负键。
+- **验证状态说明**：上述 7 轮加固已完成 **5 套离线单测全部 PASS**（`test_budget.py` PASS、`test_native_so.py` 5/5、`test_process_governance.py` 18/18、`test_teardown.py` 10/10、`test_trim_guards.py` 8/8）与本地无 R8 `assembleFastRelease` 编译及内嵌 `.so` SHA-256 一致性校验；**本批次尚未在真机覆盖安装回归**，实际长驻 PSS、弱网起播与退后台听声表现待后续真机验收。
 
 ---
 
@@ -127,7 +139,11 @@ xychart-beta
 │       ├── jniLibs/arm64-v8a/            # 预编译 libdymemtrim.so
 │       └── res/
 ├── native/
-│   └── dymemtrim.c                       # ARM64 原生内存回收库源码
+│   ├── dymemtrim.c                       # ARM64 原生内存回收库（C 部分）
+│   └── dymemtrim_cpp.cpp                 # ARM64 原生内存回收库（C++17 零外部依赖部分）
+├── tools/
+│   └── test_*.py                         # 5 套离线回归单测与边界行为模型
+├── changelog.txt                         # 版本变更记录
 ├── build.gradle.kts
 ├── gradle.properties
 └── settings.gradle.kts
@@ -141,35 +157,42 @@ xychart-beta
 
 仓库包含 [.github/workflows/build-release.yml](.github/workflows/build-release.yml)，在推送 `main`、提交 PR、手动触发或推送 `v*` Tag 时运行：
 
-- **构建缓存**：通过 `gradle/actions/setup-gradle@v4` 与 `actions/cache@v4` 缓存 Gradle 依赖、Android 构建缓存、Kotlin 增量缓存及按 `native/dymemtrim.c` 哈希索引的 `libdymemtrim.so`，降低重复构建耗时。
-- **编译与打包**：自动使用 Android NDK 编译 `arm64-v8a` 版 `libdymemtrim.so`，随后使用 Gradle `9.9.3` 与 JDK 21 执行 `:app:assembleRelease`（开启 R8 混淆与资源裁剪），输出 APK 与 `.sha256` 文件；推送 `v*` Tag 时自动创建 Release。
+- **构建缓存**：通过 `gradle/actions/setup-gradle@v4` 与 `actions/cache@v4` 缓存 Gradle 依赖、Android 构建缓存、Kotlin 增量缓存及按 `native/dymemtrim.c` 与 `native/dymemtrim_cpp.cpp` 哈希索引的 `libdymemtrim.so`，降低重复构建耗时。
+- **编译与打包**：自动使用 Android NDK 编译 `arm64-v8a` 版 `libdymemtrim.so`（C + C++17，校验 `NEEDED` 依赖与 `Java_` 导出符号），随后使用 Gradle `9.9.3` 与 JDK 21 执行 `:app:assembleRelease`（开启 R8 混淆与资源裁剪），输出 APK 与 `.sha256` 文件；推送 `v*` Tag 时自动创建 Release。
 - **签名配置**：在仓库 Secrets 中配置 `KEYSTORE_BASE64` 可启用自定义签名；未配置时自动生成临时测试签名。
 
 ### 本地构建
 
-建议使用 `assembleRelease`（开启 R8，体积约 `2.0 MB`），避免使用未裁剪的 `fastRelease`（会将较多未使用的界面资源与 DEX 映射进宿主内存）：
+正式发布建议使用 CI 的 `assembleRelease`（开启 R8，体积约 `2.0 MB`）；本地调试或受限内存环境可使用跳过 R8 的 `assembleFastRelease`：
 
 ```bash
-# 可选：使用 NDK / clang 编译原生库
-clang -shared -fPIC -O3 -Wall -Wextra -Werror -march=armv8.1-a \
-  -fvisibility=hidden -Wl,-s \
+# 可选：使用 NDK / clang + clang++ 编译 C + C++17 原生库（零 libc++_shared.so 依赖）
+mkdir -p build/native app/src/main/jniLibs/arm64-v8a
+clang -O2 -fPIC -Wall -Wextra -Werror -march=armv8.1-a -fvisibility=hidden \
+  -c native/dymemtrim.c -o build/native/dymemtrim.o
+clang++ -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -march=armv8.1-a \
+  -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+  -c native/dymemtrim_cpp.cpp -o build/native/dymemtrim_cpp.o
+clang++ -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,-s \
   -o app/src/main/jniLibs/arm64-v8a/libdymemtrim.so \
-  native/dymemtrim.c -ldl
+  build/native/dymemtrim.o build/native/dymemtrim_cpp.o -ldl
 
-# 构建 R8 Release 安装包
+# 运行 5 套离线单测
+python3 tools/test_budget.py && python3 tools/test_native_so.py && \
+  python3 tools/test_process_governance.py && python3 tools/test_teardown.py && \
+  python3 tools/test_trim_guards.py
+
+# 本地构建（无 R8）：
+gradle :app:assembleFastRelease --no-daemon
+
+# 正式构建（开启 R8）：
 gradle :app:assembleRelease --build-cache --parallel --console=plain
 ```
 
-构建产物位于 `app/build/outputs/apk/release/app-release.apk`。
+构建产物位于 `app/build/outputs/apk/release/app-release.apk`（R8）或 `app/build/outputs/apk/fastRelease/app-fastRelease.apk`（无 R8）。
 
 ---
 
 ## 免责声明
 
 本项目仅供学习交流与个人设备调试使用，不包含目标应用安装包或商业签名密钥。使用前请自行评估风险，并遵守相关法律法规及平台服务协议。
-
----
-
-## 许可证
-
-本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 协议发布。
